@@ -1,0 +1,320 @@
+## Testes das fatias 1-3 do drnim-nim.
+## Rodar da raiz do projeto:
+##   nim c -r --path:src tests/test_drnim_nim.nim
+import std/[strutils]
+import drnim_nim
+
+var checks = 0
+proc check(cond: bool, nome: string) =
+  inc checks
+  if not cond:
+    echo "FALHOU: ", nome
+    quit(1)
+  echo "ok ", checks, " - ", nome
+
+let z3 = defaultZ3()
+
+# 1) O caso que o DrNim oficial nao provou: b[i] dentro de soma
+#    com requires a.len == b.len
+let certo = obligations(readFile("examples/certo.nim"))
+check(certo.len == 4, "certo gera 4 obrigacoes")
+var provadas = 0
+var provouB = false
+for ob in certo:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if ok: inc provadas
+  if "b[i]" in ob.desc and ok: provouB = true
+check(provadas == 4, "certo: 4/4 provadas")
+check(provouB, "b[i] provado dentro de soma (o caso do DrNim oficial)")
+
+# 2) Casos errados refutados com contraexemplo
+let errado = obligations(readFile("examples/errado.nim"))
+check(errado.len == 5, "errado gera 5 obrigacoes")
+var refutadas: seq[string] = @[]
+for ob in errado:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if not ok:
+    refutadas.add ob.desc
+    check(cex.len > 0, "contraexemplo presente: " & ob.desc)
+check(refutadas.len == 3, "errado: 3 refutadas")
+check(refutadas.join(" ").contains("contrato de soma"),
+      "sem garantia de tamanhos: refutado")
+check(refutadas.join(" ").contains("positivo(-3)"),
+      "positivo(-3): refutado")
+check(refutadas.join(" ").contains("a[a.len]"),
+      "a[a.len] (depois do fim): refutado")
+
+# 3) Sem requires, o mesmo b[i] NAO prova (a prova vem do contrato)
+let semContrato = obligations("""
+proc soma(a, b: openArray[int]) =
+  for i in 0 ..< a.len:
+    echo b[i]
+""")
+check(semContrato.len == 1, "sem contrato gera 1 obrigacao")
+let (okSem, _) = checkWithZ3(semContrato[0], z3)
+check(not okSem, "sem requires, b[i] nao prova")
+
+# 4) Fatia 2: ensures gera obrigação e compõe entre funções
+let ensCerto = obligations(readFile("examples/ensures_certo.nim"))
+check(ensCerto.len == 3, "ensures certo gera 3 obrigacoes")
+var ensProvadas = 0
+for ob in ensCerto:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if ok: inc ensProvadas
+check(ensProvadas == 3,
+      "ensures: retorno de g, fac(g()) e fac(x) provados")
+
+# ensures falso é refutado no retorno
+let ensFalso = obligations("""
+proc g(): int {.ensures: result > 0.} =
+  result = -5
+""")
+check(ensFalso.len == 1, "ensures falso gera 1 obrigacao")
+let (okFalso, cexFalso) = checkWithZ3(ensFalso[0], z3)
+check(not okFalso and cexFalso.len > 0,
+      "ensures falso refutado com contraexemplo")
+
+# sem ensures em g, fac(g()) NAO prova (a prova vem da promessa)
+let semEnsures = obligations("""
+proc g(): int =
+  result = 10
+proc fac(n: int) {.requires: n > 0.} =
+  discard
+proc usa() =
+  fac(g())
+""")
+check(semEnsures.len == 1, "sem ensures gera 1 obrigacao")
+let (okSemEns, _) = checkWithZ3(semEnsures[0], z3)
+check(not okSemEns, "sem ensures, fac(g()) nao prova")
+
+# 5) Fatia 2: while com invariant prova índice seguro no loop
+let whileCerto = obligations(readFile("examples/while_certo.nim"))
+check(whileCerto.len == 3, "while certo gera 3 obrigacoes")
+var whileProvadas = 0
+for ob in whileCerto:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if ok: inc whileProvadas
+check(whileProvadas == 3,
+      "while: entrada, manutencao e a[i] provados")
+
+# sem invariant, o mesmo a[i] NAO prova (falta i >= 0)
+let semInv = obligations("""
+proc percorre(a: openArray[int]) =
+  var i = 0
+  while i < a.len:
+    echo a[i]
+    inc i
+""")
+check(semInv.len == 1, "while sem invariant gera 1 obrigacao")
+let (okSemInv, _) = checkWithZ3(semInv[0], z3)
+check(not okSemInv, "sem invariant, a[i] no while nao prova")
+
+# invariant fraco (nao diz i >= 0): entrada e manutencao provam,
+# mas o indice nao
+let invFraco = obligations("""
+proc percorre(a: openArray[int]) =
+  var i = 0
+  while i < a.len:
+    {.invariant: i <= a.len.}
+    echo a[i]
+    inc i
+""")
+check(invFraco.len == 3, "invariant fraco gera 3 obrigacoes")
+var refutadasFraco: seq[string] = @[]
+for ob in invFraco:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if not ok: refutadasFraco.add ob.desc
+check(refutadasFraco.len == 1 and
+      refutadasFraco[0].contains("a[i]"),
+      "invariant fraco: so o indice refuta")
+
+# invariant que nao se mantem (i < 3 quebra no inc) e refutado
+let invQuebra = obligations("""
+proc percorre(a: openArray[int]) =
+  var i = 0
+  while i < a.len:
+    {.invariant: i < 3.}
+    echo a[i]
+    inc i
+""")
+var refutadasQuebra: seq[string] = @[]
+for ob in invQuebra:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if not ok: refutadasQuebra.add ob.desc
+check(refutadasQuebra.join(" ").contains("se mantém"),
+      "invariant que nao se mantem: refutado")
+
+# 6) Fatia 3: divisão segura, overflow com faixa e ensures por caminho
+let f3Certo = obligations(readFile("examples/fatia3_certo.nim"))
+check(f3Certo.len == 7, "fatia3 certo gera 7 obrigacoes")
+var f3Provadas = 0
+var provouDiv, provouOverflow, provouElse = false
+for ob in f3Certo:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if ok: inc f3Provadas
+  if ok and "divisão segura" in ob.desc: provouDiv = true
+  if ok and "sem overflow" in ob.desc: provouOverflow = true
+  if ok and "[caminho else]" in ob.desc: provouElse = true
+check(f3Provadas == 7, "fatia3 certo: 7/7 provadas")
+check(provouDiv, "divisao provada com requires b > 0")
+check(provouOverflow, "overflow provado com faixa no requires")
+check(provouElse, "ensures provado no caminho else (condicao negada)")
+
+let f3Errado = obligations(readFile("examples/fatia3_errado.nim"))
+check(f3Errado.len == 4, "fatia3 errado gera 4 obrigacoes")
+var refutadasF3: seq[string] = @[]
+for ob in f3Errado:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if not ok:
+    refutadasF3.add ob.desc
+    check(cex.len > 0, "contraexemplo presente: " & ob.desc)
+check(refutadasF3.len == 3, "fatia3 errado: 3 refutadas")
+let refF3 = refutadasF3.join(" ")
+check("divisão segura" in refF3 and "sem overflow" in refF3 and
+      "[caminho else]" in refF3,
+      "refutados: divisao sem requires, overflow sem faixa, else errado")
+
+# mod sem requires tambem nao prova
+let modSem = obligations("""
+proc resto(a, b: int): int =
+  result = a mod b
+""")
+check(modSem.len == 1 and not checkWithZ3(modSem[0], z3).proved,
+      "sem requires, a mod b nao prova (divisor pode ser zero)")
+
+# multiplicacao: com faixa prova, sem faixa refuta
+let mulFaixa = obligations("""
+proc produto(a, b: int) {.requires: a >= -1000000 and a <= 1000000 and b >= -1000000 and b <= 1000000.} =
+  result = a * b
+""")
+check(mulFaixa.len == 1 and checkWithZ3(mulFaixa[0], z3).proved,
+      "overflow de a * b provado com faixa no requires")
+let mulSem = obligations("""
+proc produto(a, b: int): int =
+  result = a * b
+""")
+check(mulSem.len == 1 and not checkWithZ3(mulSem[0], z3).proved,
+      "sem faixa, overflow de a * b nao prova")
+let subSem = obligations("""
+proc diferenca(a, b: int): int =
+  result = a - b
+""")
+check(subSem.len == 1 and not checkWithZ3(subSem[0], z3).proved,
+      "sem faixa, overflow de a - b nao prova")
+
+# ensures por caminho com atribuicao a result nos dois ramos
+let assignCaminhos = obligations("""
+proc absoluto(n: int) {.requires: n >= -1000000 and n <= 1000000, ensures: result >= 0.} =
+  if n >= 0:
+    result = n
+  else:
+    result = -n
+""")
+var assignProvadas = 0
+for ob in assignCaminhos:
+  if checkWithZ3(ob, z3).proved: inc assignProvadas
+check(assignCaminhos.len == 3 and assignProvadas == 3,
+      "ensures por caminho com result = nos dois ramos: 3/3")
+
+# ensures so com if que retorna + caminho que cai no fim
+let soIf = obligations("""
+proc positivoOuUm(n: int) {.ensures: result > 0.} =
+  if n > 0:
+    return n
+  result = 1
+""")
+var soIfProvadas = 0
+for ob in soIf:
+  if checkWithZ3(ob, z3).proved: inc soIfProvadas
+check(soIf.len == 2 and soIfProvadas == 2,
+      "ensures: caminho if e caminho fim provados")
+
+# else usa a negacao: sem ela, devolver n no else nao provaria
+let elseNegacao = obligations("""
+proc negativoDe(n: int) {.ensures: result < 0.} =
+  if n >= 0:
+    return -1
+  else:
+    return n
+""")
+var elseProvadas = 0
+for ob in elseNegacao:
+  if checkWithZ3(ob, z3).proved: inc elseProvadas
+check(elseNegacao.len == 2 and elseProvadas == 2,
+      "else vale com a condicao negada (n < 0)")
+
+# 7) Fatia 4: overflow de vetor com faixa de elemento/assume,
+# low(int) div -1, codigo realista estilo montadora
+let f4Certo = obligations(readFile("examples/fatia4_certo.nim"))
+check(f4Certo.len == 12, "fatia4 certo gera 12 obrigacoes")
+var f4Provadas = 0
+var provouOverflowVetor, provouContratoFaixa = false
+for ob in f4Certo:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if ok: inc f4Provadas
+  if ok and "sem overflow em (a[i] + b[i])" in ob.desc:
+    provouOverflowVetor = true
+  if ok and "contrato de somaAtributos" in ob.desc:
+    provouContratoFaixa = true
+check(f4Provadas == 12, "fatia4 certo: 12/12 provadas")
+check(provouOverflowVetor,
+      "overflow de a[i] + b[i] provado com faixa dos elementos")
+check(provouContratoFaixa,
+      "contrato com faixa de elemento cobrado de quem chama")
+
+let f4Errado = obligations(readFile("examples/fatia4_errado.nim"))
+check(f4Errado.len == 6, "fatia4 errado gera 6 obrigacoes")
+var refutadasF4: seq[string] = @[]
+for ob in f4Errado:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if not ok:
+    refutadasF4.add ob.desc
+    check(cex.len > 0, "contraexemplo presente: " & ob.desc)
+check(refutadasF4.len == 2, "fatia4 errado: 2 refutadas")
+let refF4 = refutadasF4.join(" ")
+check("sem overflow em (a[i] + b[i])" in refF4 and
+      "low(int) div -1" in refF4,
+      "refutados: faixa sem teto e low(int) div -1")
+
+# low(int) div -1: com dividendo limitado prova, mod -1 sem limite nao
+let divMenosUmOk = obligations("""
+proc divide(a, b: int) {.requires: a >= -1000000 and b == -1.} =
+  result = a div b
+""")
+check(divMenosUmOk.len == 1 and
+      checkWithZ3(divMenosUmOk[0], z3).proved,
+      "a div -1 provado com dividendo limitado")
+let modMenosUm = obligations("""
+proc resto(a, b: int) {.requires: b == -1.} =
+  result = a mod b
+""")
+check(modMenosUm.len == 1 and
+      not checkWithZ3(modMenosUm[0], z3).proved,
+      "a mod -1 sem limite nao prova (low(int) mod -1)")
+
+# sem faixa de elemento, overflow de vetor nao gera obrigacao
+# (so os 2 indices) — limite documentado, nao prova silenciosa
+let vetorSemFaixa = obligations("""
+proc soma(a, b: openArray[int]) {.requires: a.len == b.len.} =
+  for i in 0 ..< a.len:
+    echo a[i] + b[i]
+""")
+check(vetorSemFaixa.len == 2,
+      "sem faixa de elemento: so obrigacoes de indice")
+
+# assume fraco (sem teto) gera a obrigacao e ela refuta
+let assumeFraco = obligations("""
+proc soma(a, b: openArray[int]) {.requires: a.len == b.len.} =
+  for i in 0 ..< a.len:
+    {.assume: a[i] >= 0 and b[i] >= 1.}
+    echo a[i] + b[i]
+""")
+var assumeRefutou = false
+for ob in assumeFraco:
+  if "sem overflow" in ob.desc and
+     not checkWithZ3(ob, z3).proved:
+    assumeRefutou = true
+check(assumeFraco.len == 3 and assumeRefutou,
+      "assume sem teto: overflow de vetor refuta")
+
+echo "OK total ", checks, " checks"

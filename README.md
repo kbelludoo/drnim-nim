@@ -1,0 +1,181 @@
+# drnim-nim — prova antes de rodar, em Nim puro
+
+Fatias 1-4 (2026-12-30), no estilo do torchnim: fatias pequenas testadas.
+
+Instalação: `nimble install https://github.com/kbelludoo/drnim-nim`
+(requer o binário do Z3 no PATH, ou aponte com `--z3=caminho` / variável `DRNIM_Z3`).
+
+## A ideia em português claro
+
+Você escreve a regra junto da função (o **contrato**):
+
+```nim
+proc soma(a, b: openArray[int]) {.requires: a.len == b.len.} =
+  for i in 0 ..< a.len:
+    echo a[i] + b[i]
+```
+
+O verificador pergunta ao motor de prova **Z3**: "com essa regra valendo,
+algum acesso sai do vetor?" Se a resposta é "impossível", está **provado**.
+Se existe um jeito de quebrar, ele mostra o **contraexemplo** (os valores
+que quebram).
+
+Isso importa porque IA escrevendo código erra; prova conferida por máquina
+não depende de confiar na IA.
+
+## O que a fatia 1 já faz (testado)
+
+- **Prova o caso que o DrNim oficial não provou** no teste de 2026-12-30:
+  dentro de `soma`, com `requires a.len == b.len`, o acesso `b[i]` é seguro.
+  Aqui o contrato vale **dentro** do corpo da função, não só pra quem chama.
+- **Refuta com contraexemplo** os três erros clássicos:
+  chamar `soma` sem garantir tamanhos iguais, `positivo(-3)` onde a regra
+  exige número positivo, e `a[a.len]` (um passo depois do fim da lista).
+- Sem o contrato, o mesmo `b[i]` **não** prova — a prova vem da regra
+  escrita, não de chute.
+
+Resultado medido: exemplo certo **4/4 obrigações provadas**; exemplo
+errado **3 refutadas** com contraexemplo.
+
+## O que a fatia 2 adicionou (testado)
+
+- **`ensures` é promessa conferida**: `proc g(): int {.ensures: result > 0.}`
+  gera obrigação no retorno — se o corpo devolve `-5`, refuta com
+  contraexemplo.
+- **Contratos compõem entre funções**: quem chama usa a promessa de quem
+  foi chamado. `fac(g())` prova porque `g` promete positivo e `fac` exige
+  positivo; `let x = g()` seguido de `fac(x)` também. Sem o `ensures` em
+  `g`, o mesmo `fac(g())` **não** prova.
+- **`while` com `invariant`**: a regra do loop é conferida na entrada e
+  a cada volta; junto da condição, prova o índice dentro do loop
+  (`a[i]` com `i >= 0` de invariante e `i < a.len` de condição).
+  Invariante fraco (não diz `i >= 0`) deixa o índice refutar; invariante
+  que o corpo quebra (`i < 3` com `inc i`) refuta na manutenção.
+
+Resultado medido: `examples/ensures_certo.nim` **3/3 provadas**;
+`examples/while_certo.nim` **3/3 provadas**; suíte então com **26 checks**
+verdes (13 da fatia 1 + 13 novos, Nim 2.4.4).
+
+## O que a fatia 3 adicionou (testado)
+
+- **Divisão por zero**: todo `a div b` e `a mod b` gera a obrigação
+  "divisor != 0". Com `requires: b > 0` prova; sem garantia nenhuma,
+  refuta com contraexemplo (`b = 0`).
+- **Overflow de inteiro** — o que o DrNim oficial **não** prova: todo
+  `a + b`, `a - b`, `a * b` e `-n` entre valores nomeados gera a
+  obrigação de caber no `int` de 64 bits. Com faixa no `requires`
+  (ex.: entre -1000000 e 1000000) prova; sem faixa, refuta com
+  contraexemplo (ex.: `a = 9223372036854775808` estourando a soma).
+- **`ensures` por caminho em if/else**: função que devolve um valor no
+  `if` e outro no `else` (com `return` ou `result =` nos dois ramos)
+  gera uma obrigação por caminho, e o `else` vale com a condição
+  **negada** — é isso que prova devolver `-n` quando `n` não é
+  positivo. Caminho errado no `else` refuta só naquele caminho.
+  `elif` também entra (nega as condições anteriores); só um nível de
+  if/else, sem aninhar.
+
+Resultado medido: `examples/fatia3_certo.nim` **7/7 provadas** (divisão,
+overflow de soma, overflow de `-n`, ensures dos dois caminhos);
+`examples/fatia3_errado.nim` **3 refutadas** com contraexemplo (divisão
+sem garantia, soma sem faixa, else devolvendo valor errado) e 1 provada
+(o caminho `if` certo). Suíte com **44 checks** verdes (26 das fatias
+1-2 + 18 novos, Nim 2.4.4).
+
+## O que a fatia 4 adicionou (testado)
+
+Rodou num código realista estilo montadora/torchnim (somar vetor de
+atributos, termo de dano `peso[i] * base[i]`, média com divisão) e
+fechou os buracos baratos que apareceram:
+
+- **Overflow com operando de vetor**: escrevendo a faixa dos elementos
+  no contrato (`a[i] >= -100000 and a[i] <= 100000`, idem `b[i]`), o
+  `a[i] + b[i]` e o `peso[i] * base[i]` geram obrigação de overflow e
+  **provam**. Faixa sem teto refuta com contraexemplo. Sem faixa
+  nenhuma, continua sem gerar obrigação (limite abaixo) — por isso o
+  exemplo certo da fatia 1 segue 4/4.
+- **`{.assume: ...}`** dentro do loop vale como fato pras linhas
+  seguintes, alternativa à faixa no `requires`. Quem escreve `assume`
+  assume o risco: a prova vale se o fato for verdade.
+- **`low(int) div -1`**: o caso especial que estoura mesmo com divisor
+  diferente de zero entrou na obrigação de divisão segura (vale pra
+  `mod` também). Dividir por -1 sem limitar o dividendo refuta com
+  contraexemplo `a = low(int), b = -1`; com dividendo limitado, prova.
+
+Resultado medido: `examples/fatia4_certo.nim` **12/12 provadas**;
+`examples/fatia4_errado.nim` **2 refutadas** com contraexemplo e 4
+provadas (índices). Suíte com **57 checks** verdes (44 das fatias 1-3
++ 13 novos, Nim 2.4.4), contagens das fatias anteriores intactas.
+
+## Como rodar
+
+```sh
+export PATH="$HOME/.nimble/bin:$PATH"
+nim c -d:release -o:drnim_nim src/drnim_nim.nim
+./drnim_nim examples/certo.nim          # 4 provadas, exit 0
+./drnim_nim examples/errado.nim         # 3 refutadas, exit 1
+./drnim_nim examples/ensures_certo.nim  # 3 provadas, exit 0
+./drnim_nim examples/while_certo.nim    # 3 provadas, exit 0
+./drnim_nim examples/fatia3_certo.nim   # 7 provadas, exit 0
+./drnim_nim examples/fatia3_errado.nim  # 3 refutadas, exit 1
+./drnim_nim examples/fatia4_certo.nim   # 12 provadas, exit 0
+./drnim_nim examples/fatia4_errado.nim  # 2 refutadas, exit 1
+nim c -r --path:src tests/test_drnim_nim.nim
+```
+
+O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
+o `z3` do PATH; troque com
+`--z3=caminho` ou variável `DRNIM_Z3`.
+
+## Formato aceito (subset das fatias 1-4)
+
+- `proc nome(params) {.requires: expressão, ensures: expressão.}` —
+  `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
+  é conferido no retorno (`result = expr` ou `return expr`) e vale pra
+  quem chama, inclusive aninhado (`fac(g())`) e via variável
+  (`let x = g()`).
+- Corpo com `for i in 0 ..< x.len:` (ou `..`), `while cond:` com
+  `{.invariant: expressão.}` na primeira linha do bloco, `if/elif/else`
+  de um nível (else com a condição negada; `ensures` conferido por
+  caminho), acessos `x[expr]`, atribuições simples (`let/var x = expr`,
+  `inc/dec x`, `x += expr`) e chamadas a procs com contrato. Pragma de
+  contrato na mesma linha do `proc`.
+- Expressões inteiras: `+ - * div mod`, comparações, `and/or/not`,
+  `x.len`, números e nomes. Tudo vira variável inteira no Z3;
+  tamanhos são assumidos `>= 0`.
+- Faixa de elemento no `requires` (`a[i] >= ... and a[i] <= ...`) e
+  `{.assume: expressão.}` em linha própria dentro do corpo: valem
+  como fato e ligam a prova de overflow dos acessos mencionados.
+
+## Limites honestos
+
+- **Não é um compilador Nim**: lê um subset simples por texto, sem tipos
+  de verdade, sem macros, sem genéricos, sem objetos. Código fora do
+  subset pode ser ignorado em silêncio — não confie sem olhar as
+  obrigações geradas.
+- Prova **índice, contrato de chamada, `ensures` (inclusive por
+  caminho if/else), invariante de `while`, divisão por zero e overflow
+  de `+ - *`/`-x` (inclusive operando de vetor com faixa de elemento
+  escrita) e `low(int) div -1`**; não prova término do loop nem
+  float. Overflow de vetor **sem faixa escrita** não gera obrigação
+  (o valor do elemento é desconhecido demais pra provar qualquer
+  coisa — escrever a faixa é o preço da prova), e operando vindo de
+  chamada também não. A faixa vale pro acesso exato escrito (`a[i]`
+  não cobre `a[j]`). Divisão é só `div`/`mod` de inteiro (o `/` de
+  float fica fora).
+- `if/else` só um nível, sem aninhar e com no máximo um `elif` com
+  atribuição a `result`; `while` dentro de `while` e
+  `break/continue` ainda não entram. Atribuição dentro do `while` não
+  vira fato pras voltas seguintes — só o invariante carrega informação
+  de uma volta pra outra, que é o desenho certo, mas exige escrever o
+  invariante completo.
+- Contrato fraco prova pouco: se a regra escrita estiver errada, a prova
+  garante a regra errada. Quem revisa a regra continua sendo gente.
+- Depende do binário do Z3 instalado fora do projeto.
+
+## Próximas fatias (na ordem)
+
+1. Ligar no vetor-provado e num projeto real (montadora/torchnim),
+   adaptando um trecho de verdade ao subset.
+2. Overflow em valor vindo de chamada (usando o `ensures` de quem
+   foi chamado como faixa).
+3. Só depois: pensar em publicar.

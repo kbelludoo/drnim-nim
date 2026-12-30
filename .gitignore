@@ -1,0 +1,4 @@
+nimcache/
+*.exe
+drnim_nim
+test_drnim_nim
