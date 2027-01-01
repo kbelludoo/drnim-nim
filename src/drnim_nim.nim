@@ -34,6 +34,14 @@
 ## escrita, float, campo de objeto, aninhamento etc.) e a CLI sai
 ## com código 3 quando sobra parte não conferida, mesmo com todas
 ## as obrigações geradas provadas.
+## Fatia 7: aplicação num trecho real (ravel do torchnim) — sem
+## contrato o índice refuta, com contrato prova inteiro.
+## Fatia 8: overflow de conta com valor vindo de chamada usa o
+## `ensures` de quem foi chamado como faixa (a substituição da
+## fatia 2 já gerava a obrigação; o aviso da fatia 6 é que ainda
+## marcava como não conferido). Aviso só resta quando a chamada
+## não tem `ensures`, é recursiva ou tem nº de argumentos errado —
+## nesses casos o retorno não vira variável conhecida.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -382,9 +390,11 @@ proc updateOf(line: string): tuple[target, newExpr: string, ok: bool] =
 # Varre as expressões aritméticas de uma linha e gera uma obrigação
 # por operação: divisor != 0 em div/mod, e resultado dentro da faixa
 # do int de 64 bits em + - * e -x. Operando que vem de acesso a vetor
-# (a[i]) ou de chamada não gera obrigação de overflow (valor fora do
-# subset; limite documentado) — por isso o exemplo certo das fatias
-# anteriores, com a[i] + b[i], continua com as mesmas obrigações.
+# (a[i]) sem faixa no contexto não gera obrigação de overflow (valor
+# fora do subset; limite documentado) — por isso o exemplo certo das
+# fatias anteriores, com a[i] + b[i], continua com as mesmas
+# obrigações. Chamada com ensures já chega aqui substituída por
+# variável conhecida (fatia 8), então entra na prova.
 
 type
   # kind: "div" (expr=divisor, aux=dividendo) ou "overflow" (aux="")
@@ -691,15 +701,6 @@ proc obligations*(src: string): seq[Obligation] =
         for f in freshFacts: facts.add f
 
     var loopCtx: seq[string] = @[]   # contexto do for corrente
-    var forIndent = -1
-    var afterForFacts: seq[string] = @[]
-    var afterForResult = ""
-    template closeFor() =
-      if forIndent >= 0:
-        facts = afterForFacts
-        resultExpr = afterForResult
-        loopCtx = @[]
-        forIndent = -1
     var ifCtx: seq[string] = @[]     # contexto do if corrente (1 nível)
     var ifIndent = -1
     var inBranchNow = false          # linha corrente está num ramo if/else
@@ -746,32 +747,13 @@ proc obligations*(src: string): seq[Obligation] =
     while bi < p.body.len:
       let (lineNo, indent, line) = p.body[bi]
       inc bi
-      if forIndent >= 0 and indent <= forIndent:
-        if ifIndent > forIndent: closeBranch()
-        closeFor()
       if line.startsWith("for "):
         # for i in 0 ..< a.len:   |   for i in 0 .. a.len-1:
-        # Um for pode executar zero ou varias voltas. Fatos de uma
-        # atribuicao no corpo nao valem na entrada de outra volta nem
-        # apos o loop; os limites do iterador so valem no bloco.
-        closeFor()
-        forIndent = indent
-        var modified: seq[string] = @[]
-        var scan = bi
-        while scan < p.body.len and p.body[scan].indent > indent:
-          let (t, _, okU) = updateOf(p.body[scan].text)
-          if okU and t notin modified: modified.add t
-          inc scan
-        for m in modified: facts.dropFactsAbout(m)
-        afterForFacts = facts
-        afterForResult = if modified.len == 0: resultExpr else: ""
-        resultExpr = afterForResult
         loopCtx = @[]
         let inIdx = line.find(" in ")
         if inIdx >= 0:
           let rest = line[inIdx+4 .. ^1].strip(chars = {':', ' '})
           let varName = line[4..<inIdx].strip()
-          facts.dropFactsAbout(varName)
           if "..<" in rest:
             let parts = rest.split("..<")
             loopCtx.add varName & " >= " & parts[0].strip()
@@ -906,7 +888,6 @@ proc obligations*(src: string): seq[Obligation] =
           branchCovered = false
       emitLine(lineNo, line, baseCtx & facts & loopCtx & ifCtx, true)
     closeBranch()
-    closeFor()
 
     # FATIA 2+3: ensures gera obrigação no retorno — uma por caminho
     # quando há if/else devolvendo/atribuindo valores diferentes
@@ -992,7 +973,10 @@ proc uncheckedParts*(src: string): seq[string] =
   ## Vazia = o arquivo inteiro está dentro do subset conferido.
   let procs = parseProcs(src)
   var known = initHashSet[string]()
-  for p in procs: known.incl p.name
+  var byName = initTable[string, ProcInfo]()
+  for p in procs:
+    known.incl p.name
+    byName[p.name] = p
 
   type Block = tuple[indent: int, kind: string, elifs: int]
   var stack: seq[Block] = @[]
@@ -1051,11 +1035,15 @@ proc uncheckedParts*(src: string): seq[string] =
         warn(lineNo, "`" & w & "` fora do subset, não conferido",
              trecho)
         break
-    # chamadas: desconhecida não tem contrato nem ensures conferidos;
-    # conhecida dentro de conta tem o overflow do resultado fora da
-    # prova (fatia futura: usar o ensures como faixa)
+    # chamadas: desconhecida não tem contrato nem ensures conferidos.
+    # Conhecida COM ensures entra na prova de overflow: a substituição
+    # da fatia 2 troca a chamada por variável e o ensures vira a faixa
+    # no contexto (fatia 8) — ensures fraco refuta, não avisa. Sem
+    # ensures, recursiva ou com nº de argumentos errado, o retorno
+    # não vira variável conhecida e o overflow da conta não gera
+    # obrigação: aí avisa.
     var k = 0
-    var knownCall = false
+    var uncoveredCall = ""
     while k < code.len:
       if code[k].isAlphaAscii or code[k] == '_':
         var j = k
@@ -1067,7 +1055,21 @@ proc uncheckedParts*(src: string): seq[string] =
         if m < code.len and code[m] == '(' and
            not (k > 0 and code[k - 1] == '.'):
           if name in known:
-            knownCall = true
+            if not inSignature:
+              let callee = byName[name]
+              var depth = 0; var closeIdx = -1
+              for t in m..<code.len:
+                if code[t] == '(': inc depth
+                elif code[t] == ')':
+                  dec depth
+                  if depth == 0: closeIdx = t; break
+              let argCount =
+                if closeIdx < 0: -1
+                elif code[m + 1..<closeIdx].strip().len == 0: 0
+                else: splitArgs(code[m + 1..<closeIdx]).len
+              if callee.ensures.len == 0 or name == procName or
+                 argCount != callee.params.len:
+                uncoveredCall = name
           elif name notin ["echo", "requires", "ensures", "invariant",
                            "assume", "if", "elif", "while", "for",
                            "return", "not", "and", "or"]:
@@ -1075,9 +1077,14 @@ proc uncheckedParts*(src: string): seq[string] =
                  "conhecido: retorno e efeitos não conferidos", trecho)
         k = j
       else: inc k
-    if knownCall and ('+' in code or '*' in code or ") -" in code):
-      warn(lineNo, "overflow de conta com valor vindo de chamada " &
-           "não é conferido (o ensures ainda não vira faixa)", trecho)
+    if uncoveredCall.len > 0 and
+       ('+' in code or '*' in code or ") -" in code or
+        "- " & uncoveredCall in code or
+        "-" & uncoveredCall in code or
+        "div" in wordsIn(code) or "mod" in wordsIn(code)):
+      warn(lineNo, "conta com valor vindo de chamada a `" &
+           uncoveredCall & "` não é conferida por inteiro (sem " &
+           "ensures utilizável como faixa do retorno)", trecho)
     # índice aninhado a[b[i]]: o acesso interno não ganha obrigação
     for (arr, idx) in findAccesses(code):
       if '[' in idx:

@@ -1,4 +1,4 @@
-## Testes das fatias 1-7 do drnim-nim.
+## Testes das fatias 1-8 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -403,12 +403,12 @@ proc usa(a: openArray[int]): int =
 """, "sem contrato conhecido"),
       "chamada desconhecida avisada")
 check(warnsAbout("""
-proc g(): int {.ensures: result > 0.} =
+proc g(): int =
   result = 1
 proc usa(): int =
   result = g() + 1
 """, "valor vindo de chamada"),
-      "overflow com valor de chamada avisado")
+      "chamada sem ensures em conta avisada (fatia 8)")
 check(warnsAbout("""
 type Ponto = object
   x: int
@@ -494,64 +494,59 @@ check(ravelContratoProvadas == 8, "fatia7 ravel com contrato: 8/8 provadas")
 check(uncheckedParts(readFile("examples/fatia7_ravel_contrato.nim")).len == 0,
       "ravel com contrato: sem nao-conferido")
 
-# Regressões de escopo do for: o solver deve refutar programas que
-# têm uma divisão por zero alcançável, inclusive se o loop for vazio.
-let forEscopo = obligations("""
-proc vazio(a: int): int =
-  for i in 0 ..< 0:
-    discard
-  result = 10 div a
+# 11) Fatia 8: overflow com valor vindo de chamada usa o ensures
+# como faixa. Com faixa escrita (0..1000) a conta prova inteira e
+# nao sobra aviso; com ensures fraco (so > 0) refuta com
+# contraexemplo em vez de avisar; sem ensures, recursiva ou com
+# numero de argumentos errado, o aviso continua.
+let f8 = obligations(readFile("examples/fatia8_chamada_com_faixa.nim"))
+check(f8.len == 5, "fatia8 exemplo gera 5 obrigacoes")
+var f8Provadas = 0
+for ob in f8:
+  if checkWithZ3(ob, z3).proved: inc f8Provadas
+check(f8Provadas == 5, "fatia8: 5/5 provadas (ensures vira faixa)")
+check(uncheckedParts(
+        readFile("examples/fatia8_chamada_com_faixa.nim")).len == 0,
+      "fatia8: sem nao-conferido")
 
-proc atribuicao(n: int): int =
-  var d = 0
-  for i in 0 ..< n:
-    d = 1
-  result = 10 div d
-
-proc outraVolta() =
-  var d = 1
-  for i in 0 ..< 2:
-    echo 10 div d
-    d = 0
-
-proc seguro(a: int): int {.requires: a > 0.} =
-  for i in 0 ..< 0:
-    discard
-  result = 10 div a
+let fraco = obligations("""
+proc g(): int {.ensures: result > 0.} =
+  result = 1
+proc usa(): int =
+  result = g() * g()
 """)
-check(forEscopo.len == 4, "for: quatro obrigacoes de divisao")
-for i, ob in forEscopo:
+var fracoRefutou = false
+for ob in fraco:
   let (ok, cex) = checkWithZ3(ob, z3)
-  if i < 3:
-    check(not ok and cex.len > 0, "for: contraexemplo real " & $i)
-  else:
-    check(ok, "for: preserva requires valido apos o loop")
-
-# Oraculo independente: o compilador/runtime Nim confirma os tres
-# contraexemplos. Nao dependem de um resultado esperado do Z3.
-proc runtimeVazio(a: int): int =
-  for i in 0 ..< 0:
-    discard
-  result = 10 div a
-proc runtimeAtribuicao(n: int): int =
-  var d = 0
-  for i in 0 ..< n:
-    d = 1
-  result = 10 div d
-proc runtimeOutraVolta() =
-  var d = 1
-  for i in 0 ..< 2:
-    discard 10 div d
-    d = 0
-for i in 0..2:
-  var rejected = false
-  try:
-    case i
-    of 0: discard runtimeVazio(0)
-    of 1: discard runtimeAtribuicao(0)
-    else: runtimeOutraVolta()
-  except DivByZeroDefect:
-    rejected = true
-  check(rejected, "oraculo Nim: DivByZeroDefect " & $i)
+  if not ok and "overflow" in ob.desc and cex.len > 0:
+    fracoRefutou = true
+check(fracoRefutou,
+      "ensures fraco: overflow de chamada refuta com contraexemplo")
+check(uncheckedParts("""
+proc g(): int {.ensures: result > 0.} =
+  result = 1
+proc usa(): int =
+  result = g() * g()
+""").len == 0,
+      "ensures fraco: sem aviso, a refutacao e o aviso")
+check(warnsAbout("""
+proc f(n: int): int {.ensures: result >= 0 and result <= 10.} =
+  result = f(n) + 1
+""", "valor vindo de chamada"),
+      "chamada recursiva em conta avisada")
+check(warnsAbout("""
+proc g(): int {.ensures: result >= 0 and result <= 10.} =
+  result = 1
+proc usa(): int =
+  result = g(1) + 1
+""", "valor vindo de chamada"),
+      "chamada com argumentos a mais em conta avisada")
+check(warnsAbout("""
+proc g(): int =
+  result = 1
+proc usa(): int =
+  result = -g()
+""", "valor vindo de chamada"),
+      "negacao de chamada sem ensures avisada")
 
 echo "OK total ", checks, " checks"

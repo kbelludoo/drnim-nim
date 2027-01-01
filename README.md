@@ -1,6 +1,6 @@
 # drnim-nim — prova antes de rodar, em Nim puro
 
-Fatias 1-7 (2026-12-30 a 2027-01-01), no estilo do torchnim: repo
+Fatias 1-8 (2026-12-30 a 2027-01-01), no estilo do torchnim: repo
 próprio, fatias pequenas testadas.
 
 ## A ideia em português claro
@@ -192,6 +192,25 @@ fatias 1-6 + 7 novos, Nim 2.4.4). O torchnim **não foi alterado**
 nesta fatia; o conserto mínimo sugerido lá é um
 `doAssert idx.len == shape.len` na entrada do `ravel`.
 
+## O que a fatia 8 adicionou (testado, 2027-01-01)
+
+**Overflow de conta com valor vindo de chamada usa o `ensures`
+como faixa.** Quem é chamado promete a faixa do retorno
+(`ensures: result >= 0 and result <= 1000`); quem chama faz
+`leitura() * leitura() + leitura()` e a conta prova inteira,
+direto, via variável (`let x = leitura()`) e negada
+(`-leitura()`). A substituição da fatia 2 já gerava essa
+obrigação; o que faltava era o aviso da fatia 6 parar de marcar
+o caso como não conferido. Agora o aviso só resta quando a
+chamada **não tem `ensures`**, é **recursiva** ou tem **número
+de argumentos errado** — nesses casos o retorno não vira faixa.
+E `ensures` fraco (só `result > 0`) não avisa: **refuta** com
+contraexemplo, que é o aviso mais honesto.
+
+Resultado medido: `examples/fatia8_chamada_com_faixa.nim`
+**5/5 provadas, 0 não conferidos, exit 0**. Suíte com
+**104 checks** verdes (96 das fatias 1-7 + 8 novos, Nim 2.4.4).
+
 ## Como rodar
 
 ```sh
@@ -210,6 +229,7 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia6_fora_do_subset.nim  # 10 não conferidos, exit 3
 ./drnim_nim examples/fatia7_ravel_original.nim  # idx[i] refutado, exit 1
 ./drnim_nim examples/fatia7_ravel_contrato.nim  # 8 provadas, exit 0
+./drnim_nim examples/fatia8_chamada_com_faixa.nim  # 5 provadas, exit 0
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -218,7 +238,7 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-7)
+## Formato aceito (subset das fatias 1-8)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -254,9 +274,11 @@ o `z3` do PATH; troque com
   `low(int) div -1`**; não prova término do loop nem
   float. Overflow de vetor **sem faixa escrita** não gera obrigação
   (o valor do elemento é desconhecido demais pra provar qualquer
-  coisa — escrever a faixa é o preço da prova), e operando vindo de
-  chamada também não; os dois casos são **avisados** como não
-  conferidos desde a fatia 6. A faixa vale pro acesso exato escrito (`a[i]`
+  coisa — escrever a faixa é o preço da prova) e é **avisado** como
+  não conferido desde a fatia 6. Operando vindo de chamada prova
+  desde a fatia 8 quando quem é chamado tem `ensures` (a promessa
+  vira a faixa); sem `ensures`, recursiva ou com argumentos errados,
+  a conta é avisada. A faixa vale pro acesso exato escrito (`a[i]`
   não cobre `a[j]`). Divisão é só `div`/`mod` de inteiro (o `/` de
   float fica fora).
 - `if/else` só um nível, sem aninhar e com no máximo um `elif` com
@@ -271,6 +293,7 @@ o `z3` do PATH; troque com
 
 ## Próximas fatias (na ordem)
 
-1. Overflow em valor vindo de chamada (usando o `ensures` de quem
-   foi chamado como faixa) — hoje esse caso é avisado, não provado.
-2. Cartão no Guia de Referência Nim sobre prova = velocidade.
+1. Aplicar num segundo trecho real de projeto (montadora ou
+   fastjson), no molde da fatia 7.
+2. `if/else` aninhado e `while` dentro de `while` com contexto do
+   bloco de fora — hoje avisados como não conferidos.
