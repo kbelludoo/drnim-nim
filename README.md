@@ -1,6 +1,6 @@
 # drnim-nim — prova antes de rodar, em Nim puro
 
-Fatias 1-8 (2026-12-30 a 2027-01-01), no estilo do torchnim: repo
+Fatias 1-9 (2026-12-30 a 2027-01-01), no estilo do torchnim: repo
 próprio, fatias pequenas testadas.
 
 ## A ideia em português claro
@@ -211,6 +211,43 @@ Resultado medido: `examples/fatia8_chamada_com_faixa.nim`
 **5/5 provadas, 0 não conferidos, exit 0**. Suíte com
 **104 checks** verdes (96 das fatias 1-7 + 8 novos, Nim 2.4.4).
 
+## O que a fatia 9 adicionou (testado, 2027-01-01)
+
+Segundo trecho real de projeto: o `fjLiteral` do **fastjson**
+(`src/fastjson.nim`), que confere se o texto na posição `i` é
+`"true"`/`"false"`/`"null"` lendo `s[i + k]` dentro da condição
+de um `if`, protegido pela guarda inicial
+`if i + lit.len > s.len: return false`. Aplicar nele expôs três
+buracos do verificador, fechados nesta fatia:
+
+- **Acesso na condição gera obrigação**: `if s[i + k] != lit[k]:`
+  agora confere os dois índices (e contrato de chamada na
+  condição), não só a aritmética — antes esse acesso passava
+  sem obrigação nenhuma.
+- **Guarda com `return` vale depois**: a negação da guarda no
+  topo do proc (`not (i + lit.len > s.len)`) vira fato pras
+  linhas seguintes — é ela que prova o índice no loop. Só o
+  que vale em todos os caminhos que sobrevivem ao `if/else`
+  propaga; `if` que só atribui, sem `return`, não deixa fato.
+- **Parâmetro agrupado com vírgula**: `s, lit: openArray[int],
+  i: int` é lido inteiro (antes o `i` sumia e o tipo era
+  avisado como fora do subset).
+
+Como o `fjLiteral` está hoje, sem contrato sobre `i`, só
+`lit[k]` prova: `i` negativo refuta o índice e `i` gigante
+refuta o overflow da guarda — quem chama mantém `i` entre `0`
+e `s.len`, mas o contrato está implícito. Com o contrato
+escrito (`0 <= i <= s.len`, texto até 1 bilhão de bytes,
+literal até 5), prova inteiro. O fastjson **não foi alterado**;
+o equivalente explícito lá seria um
+`doAssert i >= 0 and i <= s.len` na entrada.
+
+Resultado medido: `examples/fatia9_fjliteral_original.nim`
+**1/5 provadas, 4 refutadas, exit 1**;
+`examples/fatia9_fjliteral_contrato.nim` **8/8 provadas, 0
+não conferidos, exit 0**. Suíte com **115 checks** verdes
+(104 das fatias 1-8 + 11 novos, Nim 2.4.4).
+
 ## Como rodar
 
 ```sh
@@ -230,6 +267,8 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia7_ravel_original.nim  # idx[i] refutado, exit 1
 ./drnim_nim examples/fatia7_ravel_contrato.nim  # 8 provadas, exit 0
 ./drnim_nim examples/fatia8_chamada_com_faixa.nim  # 5 provadas, exit 0
+./drnim_nim examples/fatia9_fjliteral_original.nim  # 4 refutadas, exit 1
+./drnim_nim examples/fatia9_fjliteral_contrato.nim  # 8 provadas, exit 0
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -238,7 +277,7 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-8)
+## Formato aceito (subset das fatias 1-9)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -248,10 +287,14 @@ o `z3` do PATH; troque com
 - Corpo com `for i in 0 ..< x.len:` (ou `..`), `while cond:` com
   `{.invariant: expressão.}` na primeira linha do bloco, `if/elif/else`
   de um nível (else com a condição negada; `ensures` conferido por
-  caminho), acessos `x[expr]`, atribuições simples (`let/var x = expr`,
+  caminho; guarda com `return` no topo do proc deixa a negação
+  valendo depois; acesso na condição também gera obrigação),
+  acessos `x[expr]`, atribuições simples (`let/var x = expr`,
   `inc/dec x`, `x += expr`, `x -= expr` — acumulação e incremento
   geram obrigação de overflow) e chamadas a procs com contrato.
-  Pragma de contrato na mesma linha do `proc`.
+  Pragma de contrato na mesma linha do `proc`. Parâmetro agrupado
+  com vírgula e tipos diferentes entra
+  (`s, lit: openArray[int], i: int`).
 - Expressões inteiras: `+ - * div mod`, comparações, `and/or/not`,
   `x.len`, números e nomes. Tudo vira variável inteira no Z3;
   tamanhos são assumidos entre `0` e `high(int)`.
@@ -293,7 +336,7 @@ o `z3` do PATH; troque com
 
 ## Próximas fatias (na ordem)
 
-1. Aplicar num segundo trecho real de projeto (montadora ou
-   fastjson), no molde da fatia 7.
-2. `if/else` aninhado e `while` dentro de `while` com contexto do
+1. `if/else` aninhado e `while` dentro de `while` com contexto do
    bloco de fora — hoje avisados como não conferidos.
+2. Aplicar num trecho real da montadora (PoE2), no molde das
+   fatias 7 e 9.

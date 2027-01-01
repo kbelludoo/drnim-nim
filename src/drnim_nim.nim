@@ -42,6 +42,14 @@
 ## marcava como não conferido). Aviso só resta quando a chamada
 ## não tem `ensures`, é recursiva ou tem nº de argumentos errado —
 ## nesses casos o retorno não vira variável conhecida.
+## Fatia 9: aplicação num segundo trecho real (fjLiteral do
+## fastjson) fechou três buracos que ele expôs: acesso dentro da
+## condição de if/elif/while gera obrigação de índice (antes só
+## a aritmética da condição era conferida); a negação de uma
+## guarda com `return` no topo do proc vale nas linhas seguintes
+## (`if i + lit.len > s.len: return` é o que protege o loop
+## depois); e parâmetro agrupado com vírgula e tipos diferentes
+## (`s, lit: openArray[int], i: int`) é lido inteiro.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -199,6 +207,21 @@ proc extractPragma(line, key: string): string =
   if rest.endsWith("="): rest = rest[0..^2].strip()
   rest
 
+proc splitTopLevel(s: string): seq[string] =
+  ## fatia 9: separa parâmetros por ',' e ';' sem quebrar dentro
+  ## de []/()/{} — `s, lit: openArray[int], i: int` e
+  ## `a: array[3, int]` precisam dessa leitura.
+  var depth = 0
+  var cur = ""
+  for c in s:
+    if c in "([{": inc depth
+    elif c in ")]}": dec depth
+    if c in ",;" and depth == 0:
+      result.add cur.strip(); cur = ""
+    else:
+      cur &= c
+  if cur.strip().len > 0: result.add cur.strip()
+
 proc parseProcs(src: string): seq[ProcInfo] =
   var cur: ProcInfo
   var inProc = false
@@ -222,12 +245,19 @@ proc parseProcs(src: string): seq[ProcInfo] =
             if depth == 0: closeIdx = j; break
         if closeIdx > openIdx:
           let inside = line[openIdx+1 ..< closeIdx]
-          for group in inside.split(';'):
+          # nomes sem tipo ainda (`s` em `s, lit: T, i: int`)
+          # esperam o tipo do grupo seguinte (fatia 9)
+          var pending: seq[string] = @[]
+          for group in splitTopLevel(inside):
             let colon = group.find(':')
             let namesPart = if colon >= 0: group[0..<colon] else: group
             for n in namesPart.split(','):
               let nm = n.strip().strip(chars = {'*'})
-              if nm.len > 0 and nm[0].isAlphaAscii: cur.params.add nm
+              if nm.len > 0 and nm[0].isAlphaAscii: pending.add nm
+            if colon >= 0:
+              for nm in pending: cur.params.add nm
+              pending = @[]
+          for nm in pending: cur.params.add nm
       cur.requires = extractPragma(line, "requires")
       cur.ensures = extractPragma(line, "ensures")
     elif inProc:
@@ -721,6 +751,12 @@ proc obligations*(src: string): seq[Obligation] =
     var branchAssign: seq[EnsPath] = @[]   # result = expr por ramo
     var branchHasElse = false
     var branchReturned: seq[string] = @[]  # rótulos de ramo com return
+    # fatia 9: indentação do corpo do proc — guarda com return só
+    # propaga fato no topo do proc (dentro de loop, o fato falaria
+    # da volta corrente e vazaria pra fora dela)
+    var bodyIndent = high(int)
+    for bl in p.body:
+      if bl.indent < bodyIndent: bodyIndent = bl.indent
 
     template closeBranch() =
       ## fecha o if/else: fatos voltam ao de antes (menos variáveis
@@ -728,6 +764,34 @@ proc obligations*(src: string): seq[Obligation] =
       if ifIndent >= 0:
         facts = preBranchFacts
         for m in branchModified: facts.dropFactsAbout(m)
+        # fatia 9: guarda com return — o que vale em TODOS os
+        # caminhos que sobrevivem ao if/else vira fato pras linhas
+        # seguintes. `if i + lit.len > s.len: return 0` deixa
+        # `not (i + lit.len > s.len)` valendo no loop depois, que
+        # é exatamente a proteção do fjLiteral do fastjson.
+        # Interseção dos contextos sobreviventes: if que só
+        # atribui (sem return) não deixa fato nenhum, como deve.
+        if ifIndent == bodyIndent and branchReturned.len > 0:
+          var survivors: seq[seq[string]] = @[]
+          if "if" notin branchReturned:
+            survivors.add @[branchConds[0]]
+          if branchConds.len > 1 and "elif" notin branchReturned:
+            survivors.add @["not (" & branchConds[0] & ")",
+                            branchConds[1]]
+          if branchHasElse and "else" notin branchReturned:
+            survivors.add branchConds.mapIt("not (" & it & ")")
+          if not branchHasElse:
+            survivors.add branchConds.mapIt("not (" & it & ")")
+          if survivors.len > 0:
+            for f in survivors[0]:
+              var everywhere = true
+              for s in survivors[1..^1]:
+                if f notin s: everywhere = false
+              # fato sobre variável mudada num ramo sobrevivente
+              # falaria do valor velho: não propaga
+              for m in branchModified:
+                if mentionsVar(f, m): everywhere = false
+              if everywhere and f notin facts: facts.add f
         let labels = branchAssign.mapIt(it.label)
         var leaves = @["if"]
         if branchConds.len > 1: leaves.add "elif"
@@ -760,6 +824,9 @@ proc obligations*(src: string): seq[Obligation] =
         if ifIndent > forIndent: closeBranch()
         closeFor()
       if line.startsWith("for "):
+        # fatia 9: for depois de uma guarda fecha o ramo antes,
+        # pra negação da guarda valer dentro do loop
+        if ifIndent >= 0 and indent <= ifIndent: closeBranch()
         # for i in 0 ..< a.len:   |   for i in 0 .. a.len-1:
         # Um for pode executar zero ou varias voltas. Fatos de uma
         # atribuicao no corpo nao valem na entrada de outra volta nem
@@ -792,6 +859,7 @@ proc obligations*(src: string): seq[Obligation] =
             loopCtx.add varName & " <= " & parts[1].strip()
         continue
       if line.startsWith("while "):
+        if ifIndent >= 0 and indent <= ifIndent: closeBranch()
         # while cond:  +  {.invariant: expr.} na 1ª linha do bloco
         # (ou na própria linha do while)
         var cond = line[6..^1].strip()
@@ -844,8 +912,10 @@ proc obligations*(src: string): seq[Obligation] =
         # 3) dentro do loop valem invariante + condição
         var innerCtx = baseCtx & stableFacts & @[cond]
         if invariant.len > 0: innerCtx.add invariant
-        emitArith(lineNo, cond, baseCtx & facts)
+        # fatia 9: condição também gera obrigação de índice e de
+        # contrato de chamada, não só de aritmética
         inBranchNow = false
+        emitLine(lineNo, cond, baseCtx & facts, false)
         for bl in bodyLines:
           emitLine(bl.lineNo, bl.text, innerCtx, false)
         # depois do loop, fato sobre variável mudada não vale mais;
@@ -857,7 +927,9 @@ proc obligations*(src: string): seq[Obligation] =
       if line.startsWith("if "):
         closeBranch()
         let cond = line[3..^1].strip(chars = {':', ' '})
-        emitArith(lineNo, cond, baseCtx & facts & loopCtx)
+        # fatia 9: `if s[i + k] != lit[k]:` confere os dois índices
+        inBranchNow = false
+        emitLine(lineNo, cond, baseCtx & facts & loopCtx, false)
         branchConds = @[cond]
         branchLabel = "if"
         preBranchFacts = facts
@@ -870,8 +942,9 @@ proc obligations*(src: string): seq[Obligation] =
         facts = preBranchFacts
         if line.startsWith("elif "):
           let cond = line[5..^1].strip(chars = {':', ' '})
-          emitArith(lineNo, cond, baseCtx & facts & loopCtx &
-                    branchConds.mapIt("not (" & it & ")"))
+          inBranchNow = false
+          emitLine(lineNo, cond, baseCtx & facts & loopCtx &
+                   branchConds.mapIt("not (" & it & ")"), false)
           ifCtx = branchConds.mapIt("not (" & it & ")") & @[cond]
           branchConds.add cond
           branchLabel = "elif"
@@ -1212,7 +1285,10 @@ proc uncheckedParts*(src: string): seq[string] =
             if '=' in inside:
               warn(lineNo, "valor padrão de parâmetro não é " &
                    "conferido", trecho)
-            for group in inside.split(';'):
+            # fatia 9: vírgula também separa grupo de tipo
+            # (`s, lit: openArray[int], i: int`), sem quebrar
+            # dentro de array[3, int]
+            for group in splitTopLevel(inside):
               let colon = group.find(':')
               if colon >= 0:
                 var typ = group[colon + 1..^1].strip()

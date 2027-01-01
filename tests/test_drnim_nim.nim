@@ -1,4 +1,4 @@
-## Testes das fatias 1-8 do drnim-nim.
+## Testes das fatias 1-9 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -548,6 +548,77 @@ proc usa(): int =
   result = -g()
 """, "valor vindo de chamada"),
       "negacao de chamada sem ensures avisada")
+
+# 12) Fatia 9: segundo trecho real (fjLiteral do fastjson).
+# Sem contrato, so lit[k] prova: i negativo/huge refuta indice
+# e overflows. Com o contrato implicito de quem chama
+# (0 <= i <= s.len, literal ate 5), prova inteiro — a negacao
+# da guarda com return protege o indice dentro da condicao
+# do if interno, que agora tambem gera obrigacao.
+let fjOrig = obligations(
+  readFile("examples/fatia9_fjliteral_original.nim"))
+check(fjOrig.len == 5, "fatia9 fjLiteral original gera 5 obrigacoes")
+var fjOrigProvadas = 0
+var fjIndiceRefutou = false
+for ob in fjOrig:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if ok: inc fjOrigProvadas
+  if not ok and "s[i + k]" in ob.desc and cex.len > 0:
+    fjIndiceRefutou = true
+check(fjOrigProvadas == 1, "fatia9 fjLiteral original: 1/5 provadas")
+check(fjIndiceRefutou,
+      "fjLiteral sem contrato: s[i + k] refutado com contraexemplo")
+check(uncheckedParts(
+        readFile("examples/fatia9_fjliteral_original.nim")).len == 0,
+      "fjLiteral original: sem nao-conferido (parametro agrupado lido)")
+
+let fjContrato = obligations(
+  readFile("examples/fatia9_fjliteral_contrato.nim"))
+check(fjContrato.len == 8,
+      "fatia9 fjLiteral com contrato gera 8 obrigacoes")
+var fjContratoProvadas = 0
+for ob in fjContrato:
+  if checkWithZ3(ob, z3).proved: inc fjContratoProvadas
+check(fjContratoProvadas == 8,
+      "fatia9 fjLiteral com contrato: 8/8 provadas")
+check(uncheckedParts(
+        readFile("examples/fatia9_fjliteral_contrato.nim")).len == 0,
+      "fjLiteral com contrato: sem nao-conferido")
+
+# guarda com return no topo: a negacao vale depois do if
+let guarda = obligations("""
+proc le(a: openArray[int], i: int): int {.requires: i >= 0.} =
+  if i >= a.len:
+    return 0
+  result = a[i]
+""")
+check(guarda.len == 1 and checkWithZ3(guarda[0], z3).proved,
+      "guarda com return: a[i] depois do if provado")
+# if que so atribui (sem return) nao deixa fato: o mesmo a[i]
+# continua refutando, como deve
+let semGuarda = obligations("""
+proc le(a: openArray[int], i: int): int {.requires: i >= 0.} =
+  if i >= a.len:
+    result = 0
+  result = a[i]
+""")
+check(semGuarda.len == 1 and not checkWithZ3(semGuarda[0], z3).proved,
+      "if sem return nao vira guarda: a[i] refuta")
+# acesso dentro da condicao gera obrigacao de indice
+let condicao = obligations("""
+proc primeiro(a: openArray[int]): int =
+  if a[0] > 0:
+    return 1
+  result = 0
+""")
+check(condicao.len == 1 and not checkWithZ3(condicao[0], z3).proved,
+      "a[0] na condicao do if: indice conferido e refuta sem garantia")
+# parametro agrupado com virgula e array com virgula interna
+check(uncheckedParts("""
+proc usa(a: array[3, int], i: int): int =
+  result = i
+""").len == 0,
+      "array[3, int] e parametro agrupado sem aviso falso")
 
 # Regressões de escopo do for: o solver deve refutar programas que
 # têm uma divisão por zero alcançável, inclusive se o loop for vazio.
