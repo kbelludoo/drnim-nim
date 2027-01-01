@@ -1,4 +1,4 @@
-## Testes das fatias 1-3 do drnim-nim.
+## Testes das fatias 1-5 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -88,14 +88,16 @@ let (okSemEns, _) = checkWithZ3(semEnsures[0], z3)
 check(not okSemEns, "sem ensures, fac(g()) nao prova")
 
 # 5) Fatia 2: while com invariant prova índice seguro no loop
+# (fatia 5: o `inc i` gera a 4ª obrigação, overflow do incremento,
+# provada porque i < a.len <= high(int))
 let whileCerto = obligations(readFile("examples/while_certo.nim"))
-check(whileCerto.len == 3, "while certo gera 3 obrigacoes")
+check(whileCerto.len == 4, "while certo gera 4 obrigacoes")
 var whileProvadas = 0
 for ob in whileCerto:
   let (ok, _) = checkWithZ3(ob, z3)
   if ok: inc whileProvadas
-check(whileProvadas == 3,
-      "while: entrada, manutencao e a[i] provados")
+check(whileProvadas == 4,
+      "while: entrada, manutencao, a[i] e inc i provados")
 
 # sem invariant, o mesmo a[i] NAO prova (falta i >= 0)
 let semInv = obligations("""
@@ -105,7 +107,8 @@ proc percorre(a: openArray[int]) =
     echo a[i]
     inc i
 """)
-check(semInv.len == 1, "while sem invariant gera 1 obrigacao")
+check(semInv.len == 2,
+      "while sem invariant gera 2 obrigacoes (indice + inc)")
 let (okSemInv, _) = checkWithZ3(semInv[0], z3)
 check(not okSemInv, "sem invariant, a[i] no while nao prova")
 
@@ -119,14 +122,15 @@ proc percorre(a: openArray[int]) =
     echo a[i]
     inc i
 """)
-check(invFraco.len == 3, "invariant fraco gera 3 obrigacoes")
+check(invFraco.len == 4, "invariant fraco gera 4 obrigacoes")
 var refutadasFraco: seq[string] = @[]
 for ob in invFraco:
   let (ok, _) = checkWithZ3(ob, z3)
   if not ok: refutadasFraco.add ob.desc
-check(refutadasFraco.len == 1 and
-      refutadasFraco[0].contains("a[i]"),
-      "invariant fraco: so o indice refuta")
+check(refutadasFraco.len == 2 and
+      refutadasFraco.join(" ").contains("a[i]") and
+      refutadasFraco.join(" ").contains("sem overflow em (i + (1))"),
+      "invariant fraco: indice e inc refutam (falta i >= 0)")
 
 # invariant que nao se mantem (i < 3 quebra no inc) e refutado
 let invQuebra = obligations("""
@@ -316,5 +320,52 @@ for ob in assumeFraco:
     assumeRefutou = true
 check(assumeFraco.len == 3 and assumeRefutou,
       "assume sem teto: overflow de vetor refuta")
+
+# 8) Fatia 5: kernel de soma ponderada provado inteiro (indice +
+# multiplicacao + acumulacao + inc, invariante de acumulador) e o
+# mesmo kernel sem teto de tamanho refutando so onde deve
+let f5Certo = obligations(readFile("examples/fatia5_certo.nim"))
+check(f5Certo.len == 8, "fatia5 certo gera 8 obrigacoes")
+var f5Provadas = 0
+var provouAcumulacao = false
+for ob in f5Certo:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if ok: inc f5Provadas
+  if ok and "sem overflow em (total + (peso[i]" in ob.desc:
+    provouAcumulacao = true
+check(f5Provadas == 8, "fatia5 certo: 8/8 provadas")
+check(provouAcumulacao,
+      "acumulacao total += peso[i] * base[i] provada (invariante)")
+
+let f5Errado = obligations(readFile("examples/fatia5_errado.nim"))
+check(f5Errado.len == 8, "fatia5 errado gera 8 obrigacoes")
+var refutadasF5: seq[string] = @[]
+for ob in f5Errado:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if not ok:
+    refutadasF5.add ob.desc
+    check(cex.len > 0, "contraexemplo presente: " & ob.desc)
+check(refutadasF5.len == 2, "fatia5 errado: 2 refutadas")
+let refF5 = refutadasF5.join(" ")
+check("sem overflow em (total +" in refF5 and "ensures" in refF5,
+      "refutados: acumulacao sem teto de tamanho e ensures")
+
+# += sem faixa nenhuma nao prova; inc sem limite tambem nao
+let acumSemFaixa = obligations("""
+proc acumula(total, x: int) =
+  var t = total
+  t += x
+""")
+check(acumSemFaixa.len == 1 and
+      not checkWithZ3(acumSemFaixa[0], z3).proved,
+      "sem faixa, overflow de t += x nao prova")
+let incSemLimite = obligations("""
+proc avanca(i: int) =
+  var j = i
+  inc j
+""")
+check(incSemLimite.len == 1 and
+      not checkWithZ3(incSemLimite[0], z3).proved,
+      "sem limite, overflow de inc j nao prova")
 
 echo "OK total ", checks, " checks"

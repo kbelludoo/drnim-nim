@@ -21,6 +21,13 @@
 ## quando o contexto traz faixa dos elementos (`requires`/`assume`
 ## mencionando `a[i]`), `{.assume: ...}` como fato, e o caso
 ## `low(int) div -1` junto da obrigação de divisão segura.
+## Fatia 5: kernel de soma ponderada provado inteiro — índice,
+## multiplicação, acumulação (`total += peso[i] * base[i]`) e
+## `inc i` — com invariante de acumulador (`total <= i * teto`).
+## `+=`/`-=`/`inc`/`dec` geram obrigação de overflow, a manutenção
+## do invariante usa substituição composta (o `i` novo não reescreve
+## o `peso[i]` já inserido) e `x.len <= high(int)` entra no contexto
+## (len é int; é o que prova `inc i` com `i < x.len`).
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -348,8 +355,12 @@ proc updateOf(line: string): tuple[target, newExpr: string, ok: bool] =
   ## x -= e, x = e. newExpr é a expressão do valor NOVO em termos do velho.
   for kw in ["inc ", "dec "]:
     if line.startsWith(kw):
-      let name = line[kw.len..^1].strip().splitWhitespace()[0]
-      return (name, name & (if kw == "inc ": " + 1" else: " - 1"), true)
+      let rest = line[kw.len..^1].strip()
+      let name = rest.split({',', ' '})[0]
+      let amount = if ',' in rest: rest.split(',', 1)[1].strip()
+                   else: "1"
+      return (name, name & (if kw == "inc ": " + (" else: " - (") &
+              amount & ")", true)
   let (target, rhs, ok) = parseAssignment(line)
   if ok: return (target, rhs, true)
   for op in ["+=", "-="]:
@@ -507,6 +518,31 @@ proc arithObligations(line: string,
   for c in ctx:
     for (arr, idx) in findAccesses(c):
       p.elemFacts.incl arr & "[" & idx & "]"
+  # fatia 5: acumulação e incremento também estouram — `total += e`,
+  # `total -= e`, `inc i`, `dec i` geram a obrigação do resultado.
+  # Sem isso, desligar checagem com base na prova deixaria o
+  # acumulador (justo o que mais cresce) fora da prova.
+  let trimmed = line.strip()
+  for kw in ["inc ", "dec "]:
+    if trimmed.startsWith(kw):
+      let (name, newExpr, okU) = updateOf(trimmed)
+      if okU:
+        p.obs.add ("overflow", "(" & newExpr & ")", "")
+  for op in ["+=", "-="]:
+    let idx = trimmed.find(op)
+    if idx > 0:
+      let name = trimmed[0..<idx].strip()
+      if name.len > 0 and name.allCharsInSet(Letters + Digits + {'_'}):
+        let rhs = trimmed[idx+2..^1].strip()
+        var rp = AParser(toks: arithTokens(rhs),
+                         elemFacts: p.elemFacts)
+        let node = rp.parseAExpr()
+        for ob in rp.obs:
+          if ob notin p.obs: p.obs.add ob
+        if node.simple:
+          p.obs.add ("overflow",
+                     "(" & name & " " & op[0] & " (" & rhs & "))", "")
+      break
   while p.pos < p.toks.len:
     let t = p.toks[p.pos]
     let startsExpr = t.isNum or t.text in ["(", "-"] or
@@ -531,9 +567,11 @@ proc obligations*(src: string): seq[Obligation] =
 
   for p in procs:
     var baseCtx: seq[string] = @[]
-    # tamanhos nunca negativos
+    # tamanhos nunca negativos e len é int (fatia 5: o teto é o que
+    # prova `inc i` quando a condição diz `i < x.len`)
     for param in p.params:
       baseCtx.add param & ".len >= 0"
+      baseCtx.add param & ".len <= " & IntHigh
     # O PONTO DA FATIA 1: requires vale dentro do corpo
     if p.requires.len > 0: baseCtx.add p.requires
 
@@ -742,14 +780,19 @@ proc obligations*(src: string): seq[Obligation] =
                   " do while",
             context: baseCtx & facts,
             goal: invariant)
-          # 2) invariante se mantém: aplica os efeitos do corpo nela
-          var invAfter = invariant
+          # 2) invariante se mantém: compõe os efeitos do corpo em
+          # termos das variáveis da entrada da volta e aplica de uma
+          # vez só (fatia 5). Substituir um por um reescrevia o `i`
+          # dentro do `peso[i]` já inserido pelo `total += ...`
+          # quando o `inc i` vinha depois — o termo viraria
+          # `peso[i + 1]`, fora da faixa escrita, e a manutenção do
+          # invariante do acumulador refutava à toa.
+          var composed = initTable[string, string]()
           for bl in bodyLines:
             let (t, newExpr, okU) = updateOf(bl.text)
             if okU:
-              var subs = initTable[string, string]()
-              subs[t] = newExpr
-              invAfter = substitute(invAfter, subs)
+              composed[t] = substitute(newExpr, composed)
+          let invAfter = substitute(invariant, composed)
           result.add Obligation(
             desc: "linha " & $lineNo & ": invariante se mantém no while",
             context: baseCtx & stableFacts & @[invariant, cond],
@@ -867,10 +910,23 @@ proc checkWithZ3*(ob: Obligation, z3Path: string):
   for v in vars:
     smt &= "(declare-const " & v & " Int)\n"
   for a in asserts: smt &= a & "\n"
-  smt &= "(assert (not " & goalSmt & "))\n(check-sat)\n"
+  smt &= "(assert (not " & goalSmt & "))\n"
+  # Fatia 5: o check-sat puro trava (>2 min) na manutenção do
+  # invariante do acumulador, que mistura termo não-linear
+  # (peso[i] * base[i]) com teto por volta; a tática qflia do Z3
+  # prova em milissegundos e refuta a variante falsa (conferido).
+  # Ela não entrega modelo, então `sat` roda de novo no modo puro
+  # para pegar o contraexemplo; `unknown` também cai pro puro,
+  # com timeout para nunca travar pra sempre.
+  let (tacticOut, _) = execCmdEx(z3Path & " -in", input =
+    "(set-option :timeout 30000)\n" & smt &
+    "(check-sat-using (then simplify solve-eqs qflia))\n")
+  if tacticOut.strip().startsWith("unsat"):
+    return (true, "")
+  var plain = "(set-option :timeout 30000)\n" & smt & "(check-sat)\n"
   if vars.len > 0:
-    smt &= "(get-value (" & toSeq(vars).join(" ") & "))\n"
-  let (outp, code) = execCmdEx(z3Path & " -in", input = smt)
+    plain &= "(get-value (" & toSeq(vars).join(" ") & "))\n"
+  let (outp, code) = execCmdEx(z3Path & " -in", input = plain)
   discard code
   if outp.strip().startsWith("unsat"):
     (true, "")
@@ -878,6 +934,8 @@ proc checkWithZ3*(ob: Obligation, z3Path: string):
     # contraexemplo: linhas do modelo depois do "sat"
     let lines = outp.strip().splitLines()
     (false, if lines.len > 1: lines[1..^1].join(" ") else: "")
+  elif tacticOut.strip().startsWith("sat"):
+    (false, "refutado pela tática qflia; modelo não obtido no modo puro")
   else:
     (false, "Z3 respondeu: " & outp.strip())
 

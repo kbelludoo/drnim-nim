@@ -1,6 +1,7 @@
 # drnim-nim — prova antes de rodar, em Nim puro
 
-Fatias 1-4 (2026-12-30), no estilo do torchnim: fatias pequenas testadas.
+Fatias 1-5 (2026-12-30 a 2026-12-31), no estilo do torchnim: fatias
+pequenas testadas.
 
 Instalação: `nimble install https://github.com/kbelludoo/drnim-nim`
 (requer o binário do Z3 no PATH, ou aponte com `--z3=caminho` / variável `DRNIM_Z3`).
@@ -106,6 +107,43 @@ Resultado medido: `examples/fatia4_certo.nim` **12/12 provadas**;
 provadas (índices). Suíte com **57 checks** verdes (44 das fatias 1-3
 + 13 novos, Nim 2.4.4), contagens das fatias anteriores intactas.
 
+## O que a fatia 5 adicionou (testado, 2026-12-31)
+
+O kernel de soma ponderada (`total += peso[i] * base[i]`) provado
+**inteiro**, para poder desligar as checagens de índice/overflow só
+nele com prova completa — era o buraco do teste de 2026-12-30, que
+provava o índice mas não o overflow do acumulador:
+
+- **`+=`/`-=`/`inc`/`dec` geram obrigação de overflow** (antes o
+  acumulador, justo o que mais cresce, ficava fora da prova).
+  `x.len <= high(int)` entra no contexto — é o que prova `inc i`
+  com `i < x.len`. Com isso `while_certo` passa de 3 para **4/4**.
+- **Invariante de acumulador**: `total <= i * 100000000` com faixa
+  dos elementos (`peso[i]` 0..1000, `base[i]` 0..100000) e teto de
+  tamanho (`peso.len <= 10000`) prova índice, multiplicação,
+  acumulação, `inc` e o `ensures` de teto do total. A manutenção
+  do invariante usa substituição composta: o `inc i` não reescreve
+  mais o `i` dentro do `peso[i]` já inserido (bug que fazia a
+  manutenção refutar à toa).
+- **Sem teto de tamanho, refuta onde deve**: o mesmo kernel sem
+  `peso.len <= 10000` prova 6/8 e refuta a acumulação e o `ensures`
+  com contraexemplo — índice provado sozinho não libera desligar
+  checagem de overflow.
+- A consulta ao Z3 usa a tática `qflia` primeiro (o `check-sat`
+  puro travava >2 min na manutenção do invariante; a tática prova
+  em milissegundos e refuta a variante falsa), com timeout de 30 s
+  e contraexemplo pelo modo puro quando refuta.
+
+Resultado medido: `examples/fatia5_certo.nim` **8/8 provadas**;
+`examples/fatia5_errado.nim` **6 provadas, 2 refutadas** com
+contraexemplo. Suíte com **67 checks** verdes (57 das fatias 1-4
++ 10 novos, Nim 2.4.4). Benchmark do mesmo kernel
+(`benchmarks/bench_soma_ponderada.nim`, dados dentro das faixas da
+prova, rodadas intercaladas, totais iguais nos dois lados):
+**~2,1-2,2x** mais rápido sem as checagens nesta máquina
+compartilhada (mediana da razão pareada em duas execuções: 2,13x
+e 2,20x; melhor tempo 2,37 -> 1,05 ns/elem na segunda).
+
 ## Como rodar
 
 ```sh
@@ -114,19 +152,22 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/certo.nim          # 4 provadas, exit 0
 ./drnim_nim examples/errado.nim         # 3 refutadas, exit 1
 ./drnim_nim examples/ensures_certo.nim  # 3 provadas, exit 0
-./drnim_nim examples/while_certo.nim    # 3 provadas, exit 0
+./drnim_nim examples/while_certo.nim    # 4 provadas, exit 0
 ./drnim_nim examples/fatia3_certo.nim   # 7 provadas, exit 0
 ./drnim_nim examples/fatia3_errado.nim  # 3 refutadas, exit 1
 ./drnim_nim examples/fatia4_certo.nim   # 12 provadas, exit 0
 ./drnim_nim examples/fatia4_errado.nim  # 2 refutadas, exit 1
+./drnim_nim examples/fatia5_certo.nim   # 8 provadas, exit 0
+./drnim_nim examples/fatia5_errado.nim  # 2 refutadas, exit 1
 nim c -r --path:src tests/test_drnim_nim.nim
+nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
 
 O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-4)
+## Formato aceito (subset das fatias 1-5)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -137,11 +178,12 @@ o `z3` do PATH; troque com
   `{.invariant: expressão.}` na primeira linha do bloco, `if/elif/else`
   de um nível (else com a condição negada; `ensures` conferido por
   caminho), acessos `x[expr]`, atribuições simples (`let/var x = expr`,
-  `inc/dec x`, `x += expr`) e chamadas a procs com contrato. Pragma de
-  contrato na mesma linha do `proc`.
+  `inc/dec x`, `x += expr`, `x -= expr` — acumulação e incremento
+  geram obrigação de overflow) e chamadas a procs com contrato.
+  Pragma de contrato na mesma linha do `proc`.
 - Expressões inteiras: `+ - * div mod`, comparações, `and/or/not`,
   `x.len`, números e nomes. Tudo vira variável inteira no Z3;
-  tamanhos são assumidos `>= 0`.
+  tamanhos são assumidos entre `0` e `high(int)`.
 - Faixa de elemento no `requires` (`a[i] >= ... and a[i] <= ...`) e
   `{.assume: expressão.}` em linha própria dentro do corpo: valem
   como fato e ligam a prova de overflow dos acessos mencionados.
@@ -153,9 +195,10 @@ o `z3` do PATH; troque com
   subset pode ser ignorado em silêncio — não confie sem olhar as
   obrigações geradas.
 - Prova **índice, contrato de chamada, `ensures` (inclusive por
-  caminho if/else), invariante de `while`, divisão por zero e overflow
-  de `+ - *`/`-x` (inclusive operando de vetor com faixa de elemento
-  escrita) e `low(int) div -1`**; não prova término do loop nem
+  caminho if/else), invariante de `while` (inclusive de acumulador),
+  divisão por zero e overflow de `+ - *`/`-x`/`+=`/`-=`/`inc`/`dec`
+  (inclusive operando de vetor com faixa de elemento escrita) e
+  `low(int) div -1`**; não prova término do loop nem
   float. Overflow de vetor **sem faixa escrita** não gera obrigação
   (o valor do elemento é desconhecido demais pra provar qualquer
   coisa — escrever a faixa é o preço da prova), e operando vindo de
@@ -174,8 +217,9 @@ o `z3` do PATH; troque com
 
 ## Próximas fatias (na ordem)
 
-1. Ligar no vetor-provado e num projeto real (montadora/torchnim),
-   adaptando um trecho de verdade ao subset.
-2. Overflow em valor vindo de chamada (usando o `ensures` de quem
+1. Avisar com honestidade código fora do subset, em vez de passar
+   em silêncio.
+2. Aplicar num trecho real de projeto (montadora/torchnim/fastjson)
+   sem quebrar o projeto.
+3. Overflow em valor vindo de chamada (usando o `ensures` de quem
    foi chamado como faixa).
-3. Só depois: pensar em publicar.
