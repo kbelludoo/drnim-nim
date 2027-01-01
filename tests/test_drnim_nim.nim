@@ -494,4 +494,64 @@ check(ravelContratoProvadas == 8, "fatia7 ravel com contrato: 8/8 provadas")
 check(uncheckedParts(readFile("examples/fatia7_ravel_contrato.nim")).len == 0,
       "ravel com contrato: sem nao-conferido")
 
+# Regressões de escopo do for: o solver deve refutar programas que
+# têm uma divisão por zero alcançável, inclusive se o loop for vazio.
+let forEscopo = obligations("""
+proc vazio(a: int): int =
+  for i in 0 ..< 0:
+    discard
+  result = 10 div a
+
+proc atribuicao(n: int): int =
+  var d = 0
+  for i in 0 ..< n:
+    d = 1
+  result = 10 div d
+
+proc outraVolta() =
+  var d = 1
+  for i in 0 ..< 2:
+    echo 10 div d
+    d = 0
+
+proc seguro(a: int): int {.requires: a > 0.} =
+  for i in 0 ..< 0:
+    discard
+  result = 10 div a
+""")
+check(forEscopo.len == 4, "for: quatro obrigacoes de divisao")
+for i, ob in forEscopo:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if i < 3:
+    check(not ok and cex.len > 0, "for: contraexemplo real " & $i)
+  else:
+    check(ok, "for: preserva requires valido apos o loop")
+
+# Oraculo independente: o compilador/runtime Nim confirma os tres
+# contraexemplos. Nao dependem de um resultado esperado do Z3.
+proc runtimeVazio(a: int): int =
+  for i in 0 ..< 0:
+    discard
+  result = 10 div a
+proc runtimeAtribuicao(n: int): int =
+  var d = 0
+  for i in 0 ..< n:
+    d = 1
+  result = 10 div d
+proc runtimeOutraVolta() =
+  var d = 1
+  for i in 0 ..< 2:
+    discard 10 div d
+    d = 0
+for i in 0..2:
+  var rejected = false
+  try:
+    case i
+    of 0: discard runtimeVazio(0)
+    of 1: discard runtimeAtribuicao(0)
+    else: runtimeOutraVolta()
+  except DivByZeroDefect:
+    rejected = true
+  check(rejected, "oraculo Nim: DivByZeroDefect " & $i)
+
 echo "OK total ", checks, " checks"
