@@ -1,4 +1,4 @@
-## Testes das fatias 1-9 do drnim-nim.
+## Testes das fatias 1-10 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -420,7 +420,9 @@ proc usa(a: openArray[int]) =
     echo x
 """, "fora do formato conferido"),
       "for x in a avisado")
-check(warnsAbout("""
+# fatia 10: if dentro de if entrou no subset (contexto em pilha);
+# o que continua avisado e if/for/while dentro de while
+check(not warnsAbout("""
 proc usa(n: int): int =
   if n > 0:
     if n > 1:
@@ -430,7 +432,15 @@ proc usa(n: int): int =
   else:
     result = 0
 """, "aninhado"),
-      "if aninhado avisado")
+      "if dentro de if sem aviso (fatia 10)")
+check(warnsAbout("""
+proc usa(n: int): int =
+  while n > 0:
+    if n > 1:
+      result = 2
+  result = n
+""", "dentro de `while`"),
+      "if dentro de while avisado")
 check(warnsAbout("""
 proc usa(a: openArray[int]) =
   a[0] = 1
@@ -833,5 +843,62 @@ proc limites(): int {.ensures: result > 0.} =
     for j in 1 .. 2:
       return i
 """, [true, true], "return usa limites externos e preserva caminho vazio")
+
+# 13) Fatia 10: contexto aninhado em pilha. If dentro de if e
+# for dentro de for enxergam condicao/limite do bloco de fora;
+# atribuir apaga o fato de contexto; ensures so dispensa o
+# caminho do fim com if/else externo fora de loop. O escopo de
+# for do PR #4 (acima) continua valendo junto.
+let f10 = obligations(readFile("examples/fatia10_aninhado.nim"))
+check(f10.len == 8, "fatia10 exemplo gera 8 obrigacoes")
+var f10Provadas = 0
+for ob in f10:
+  if checkWithZ3(ob, z3).proved: inc f10Provadas
+check(f10Provadas == 8, "fatia10: 8/8 provadas (contexto aninhado)")
+check(uncheckedParts(readFile("examples/fatia10_aninhado.nim")).len == 0,
+      "fatia10: sem nao-conferido")
+
+# guarda nao vale depois de atribuir na variavel guardada
+let invalida = obligations("""
+proc le(a: openArray[int], i: int): int {.requires: a.len <= 1000.} =
+  result = 0
+  if i >= 0:
+    if i < a.len:
+      i = 9999
+      result = a[i]
+""")
+check(invalida.len == 1 and not checkWithZ3(invalida[0], z3).proved,
+      "atribuir apaga a guarda: a[i] depois de i = 9999 refuta")
+
+# if/else de dentro cobrindo nao dispensa o caminho do fim do de fora
+let cobertura = obligations("""
+proc usa(a: openArray[int], i: int): int {.ensures: result >= 0.} =
+  result = -1
+  if i >= 0:
+    if i < a.len:
+      result = 1
+    else:
+      result = 2
+""")
+var coberturaRefutouFim = false
+for ob in cobertura:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if not ok and "caminho fim" in ob.desc: coberturaRefutouFim = true
+check(cobertura.len == 3 and coberturaRefutouFim,
+      "cobertura interna nao esconde o caminho do fim (result = -1)")
+
+# if/else dentro de for nao dispensa o caminho de zero voltas
+let zeroVoltas = obligations("""
+proc usa(a: openArray[int]): int {.ensures: result >= 0.} =
+  result = -1
+  for i in 0 ..< a.len:
+    if i > 0:
+      result = 1
+    else:
+      result = 2
+""")
+check(zeroVoltas.len == 1 and
+      not checkWithZ3(zeroVoltas[0], z3).proved,
+      "if/else em for: caminho de zero voltas conferido e refuta")
 
 echo "OK total ", checks, " checks"

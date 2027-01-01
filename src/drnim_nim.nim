@@ -50,6 +50,19 @@
 ## (`if i + lit.len > s.len: return` é o que protege o loop
 ## depois); e parâmetro agrupado com vírgula e tipos diferentes
 ## (`s, lit: openArray[int], i: int`) é lido inteiro.
+## Fatia 10: contexto aninhado — `if` dentro de `if` e `for`
+## dentro de `for` (e as combinações if/for, `while` dentro de
+## if/for) enxergam as condições e limites dos blocos de fora,
+## em pilha por indentação. Antes o contexto de fora se perdia
+## e código válido refutava (o `if` aninhado era avisado).
+## Atribuir a uma variável apaga os fatos de contexto que falam
+## dela (guarda não vale depois de `i = 9999`), e `ensures` por
+## caminho só dispensa o caminho do fim quando o if/else que
+## cobre é o mais externo e está fora de loop. O escopo de
+## `for` do PR #4 (iterador sombreado renomeado, fato de dentro
+## do loop não vaza, zero voltas conferido) fica preservado.
+## `while` dentro de `while` e if/for dentro de `while`
+## continuam avisados.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -372,8 +385,33 @@ proc mentionsVar(expr, name: string): bool =
       i = j
     else: inc i
 
+proc withoutMentioning(facts: seq[string], name: string): seq[string] =
+  ## tira os fatos que falam de `name`, pedaço a pedaço: um fato
+  ## `i >= 0 and total <= teto` perde só o pedaço do `total` quando
+  ## total muda — apagar o fato inteiro perderia o `i >= 0` junto
+  ## (foi o que quebrou o `inc i` do kernel da fatia 5).
+  for f in facts:
+    var parts: seq[string] = @[]
+    var depth = 0
+    var start = 0
+    var i = 0
+    while i < f.len:
+      if f[i] == '(': inc depth
+      elif f[i] == ')': dec depth
+      elif depth == 0 and f.continuesWith(" and ", i):
+        parts.add f[start..<i]
+        i += 5
+        start = i
+        continue
+      inc i
+    parts.add f[start..^1]
+    for part in parts:
+      let p = part.strip()
+      if p.len > 0 and not mentionsVar(p, name):
+        result.add p
+
 proc dropFactsAbout(facts: var seq[string], name: string) =
-  facts = facts.filterIt(not mentionsVar(it, name))
+  facts = withoutMentioning(facts, name)
 
 proc parseAssignment(line: string): tuple[target, rhs: string, ok: bool] =
   ## let x = expr | var x = expr | x = expr | result = expr
@@ -662,6 +700,59 @@ proc obligations*(src: string): seq[Obligation] =
     var ensuresPaths: seq[EnsPath] = @[]
     var fallthroughCtx: seq[string] = @[]  # condição p/ cair no fim
     var branchCovered = false  # if/else já cobriu todos os caminhos
+    # fatia 10: pilhas de contexto por indentação. Cada if/else e
+    # cada for abertos guardam o próprio contexto; a linha corrente
+    # enxerga todos os blocos que a contêm, não só o mais interno.
+    type BranchState = object
+      indent: int
+      conds: seq[string]      # condições do if/elif
+      label: string           # if | elif | else (ramo corrente)
+      preFacts: seq[string]   # fatos de antes do if
+      modified: seq[string]   # variáveis mudadas em algum ramo
+      assign: seq[EnsPath]    # result = expr por ramo
+      hasElse: bool
+      returned: seq[string]   # rótulos de ramo com return
+      ctx: seq[string]        # contexto do ramo corrente
+    type LoopState = object
+      indent: int
+      varName: string
+      ctx: seq[string]        # limites da variável do loop
+      modified: seq[string]   # variáveis mudadas dentro do loop
+      savedFacts: seq[string] # fatos de antes do loop (restaurar)
+      savedResultExpr: string
+    var branches: seq[BranchState] = @[]
+    var loops: seq[LoopState] = @[]
+    var inBranchNow = false   # linha corrente está num ramo if/else
+    # indentação do corpo do proc (guarda com return no topo)
+    var bodyIndent = high(int)
+    for bl in p.body:
+      if bl.indent < bodyIndent: bodyIndent = bl.indent
+
+    template loopCtxAll(): seq[string] =
+      ## limites de todos os for abertos; variável sombreada pelo
+      ## for de dentro esconde o limite do de fora (mesmo nome,
+      ## variável diferente — misturar os dois provaria errado)
+      block:
+        var acc: seq[string] = @[]
+        var seen: seq[string] = @[]
+        for li in countdown(loops.len - 1, 0):
+          if loops[li].varName notin seen:
+            seen.add loops[li].varName
+            acc = loops[li].ctx & acc
+        acc
+
+    template branchCtxAll(): seq[string] =
+      block:
+        var acc: seq[string] = @[]
+        for b in branches: acc &= b.ctx
+        acc
+
+    template branchCtxOuter(): seq[string] =
+      ## contexto dos ifs de fora, sem o ramo corrente (elif/else)
+      block:
+        var acc: seq[string] = @[]
+        for bi2 in 0 ..< branches.len - 1: acc &= branches[bi2].ctx
+        acc
 
     # fatia 3: divisão por zero e overflow de uma linha
     template emitArith(lineNo: int, line: string, ctxIn: seq[string]) =
@@ -763,52 +854,40 @@ proc obligations*(src: string): seq[Obligation] =
             facts.add target & " == (" & rhs & ")"
         for f in freshFacts: facts.add f
 
-    # Os limites do iterador são fatos locais. Ao sair, restauramos
-    # só os fatos que continuam válidos mesmo com zero ou várias voltas.
-    type ForScope = tuple[indent: int, facts: seq[string], resultExpr: string]
-    var forScopes: seq[ForScope] = @[]
-    var ifCtx: seq[string] = @[]     # contexto do if corrente (1 nível)
-    var ifIndent = -1
-    var inBranchNow = false          # linha corrente está num ramo if/else
-    # estado do ramo if/else corrente (fatia 3)
-    var branchConds: seq[string] = @[]     # condições do if/elif
-    var branchLabel = "if"                 # if | elif | else
-    var preBranchFacts: seq[string] = @[]
-    var branchModified: seq[string] = @[]
-    var branchAssign: seq[EnsPath] = @[]   # result = expr por ramo
-    var branchHasElse = false
-    var branchReturned: seq[string] = @[]  # rótulos de ramo com return
-    # fatia 9: indentação do corpo do proc — guarda com return só
-    # propaga fato no topo do proc (dentro de loop, o fato falaria
-    # da volta corrente e vazaria pra fora dela)
-    var bodyIndent = high(int)
-    for bl in p.body:
-      if bl.indent < bodyIndent: bodyIndent = bl.indent
-
     template closeBranch() =
-      ## fecha o if/else: fatos voltam ao de antes (menos variáveis
-      ## mudadas num ramo) e atribuições a result viram caminhos.
-      if ifIndent >= 0:
-        facts = preBranchFacts
-        for m in branchModified: facts.dropFactsAbout(m)
-        # fatia 9: guarda com return — o que vale em TODOS os
-        # caminhos que sobrevivem ao if/else vira fato pras linhas
-        # seguintes. `if i + lit.len > s.len: return 0` deixa
-        # `not (i + lit.len > s.len)` valendo no loop depois, que
-        # é exatamente a proteção do fjLiteral do fastjson.
-        # Interseção dos contextos sobreviventes: if que só
-        # atribui (sem return) não deixa fato nenhum, como deve.
-        if ifIndent == bodyIndent and branchReturned.len > 0:
+      ## fecha o if/else mais interno: fatos voltam ao de antes
+      ## (menos variáveis mudadas num ramo) e atribuições a result
+      ## viram caminhos de ensures.
+      if branches.len > 0:
+        let br = branches[^1]
+        let depth = branches.len
+        discard branches.pop()
+        facts = br.preFacts
+        for m in br.modified: facts.dropFactsAbout(m)
+        # guarda com return: o que vale em TODOS os caminhos que
+        # sobrevivem ao if/else vira fato pras linhas seguintes
+        # (fatia 9). No topo do proc vale direto; aninhado dentro
+        # de outro if também, porque o fechamento do if de fora
+        # restaura os fatos e o fato não vaza pra fora dele. Se há
+        # um for entre o if de fora e este, não propaga: o loop
+        # pode rodar zero vezes e a guarda nunca ter sido lida.
+        var loopBetween = false
+        if depth >= 2:
+          for l in loops:
+            if l.indent > branches[^1].indent: loopBetween = true
+        if (br.indent == bodyIndent or
+            (depth >= 2 and not loopBetween)) and
+           br.returned.len > 0 and br.conds.len > 0:
           var survivors: seq[seq[string]] = @[]
-          if "if" notin branchReturned:
-            survivors.add @[branchConds[0]]
-          if branchConds.len > 1 and "elif" notin branchReturned:
-            survivors.add @["not (" & branchConds[0] & ")",
-                            branchConds[1]]
-          if branchHasElse and "else" notin branchReturned:
-            survivors.add branchConds.mapIt("not (" & it & ")")
-          if not branchHasElse:
-            survivors.add branchConds.mapIt("not (" & it & ")")
+          if "if" notin br.returned:
+            survivors.add @[br.conds[0]]
+          if br.conds.len > 1 and "elif" notin br.returned:
+            survivors.add @["not (" & br.conds[0] & ")",
+                            br.conds[1]]
+          if br.hasElse and "else" notin br.returned:
+            survivors.add br.conds.mapIt("not (" & it & ")")
+          if not br.hasElse:
+            survivors.add br.conds.mapIt("not (" & it & ")")
           if survivors.len > 0:
             for f in survivors[0]:
               var everywhere = true
@@ -816,87 +895,165 @@ proc obligations*(src: string): seq[Obligation] =
                 if f notin s: everywhere = false
               # fato sobre variável mudada num ramo sobrevivente
               # falaria do valor velho: não propaga
-              for m in branchModified:
+              for m in br.modified:
                 if mentionsVar(f, m): everywhere = false
               if everywhere and f notin facts: facts.add f
-        let labels = branchAssign.mapIt(it.label)
+        # caminhos de atribuição deste if/else
+        for pa in br.assign:
+          if pa.kind != "covered": ensuresPaths.add pa
+        let labels = br.assign.mapIt(it.label)
         var leaves = @["if"]
-        if branchConds.len > 1: leaves.add "elif"
-        if branchHasElse: leaves.add "else"
-        let covered = branchHasElse and leaves.allIt(
-          it in branchReturned or it in labels)
-        if covered:
-          for pa in branchAssign: ensuresPaths.add pa
-          branchCovered = true
-          fallthroughCtx = @[]
-        elif branchAssign.len > 0:
-          for pa in branchAssign: ensuresPaths.add pa
-          # caminho que cai no fim: negação das condições não cobertas
-          fallthroughCtx = branchConds.mapIt("not (" & it & ")")
-          if branchHasElse: fallthroughCtx = @[branchConds[0]]
-        elif branchReturned.len > 0 and not branchHasElse:
-          fallthroughCtx = branchConds.mapIt("not (" & it & ")")
-        elif branchReturned.len > 0 and branchHasElse and
-             "else" notin branchReturned:
-          fallthroughCtx = branchConds.mapIt("not (" & it & ")")
-        ifCtx = @[]; ifIndent = -1; branchConds = @[]
-        branchAssign = @[]; branchModified = @[]
-        branchHasElse = false; branchReturned = @[]
+        if br.conds.len > 1: leaves.add "elif"
+        if br.hasElse: leaves.add "else"
+        let covered = br.hasElse and leaves.allIt(
+          it in br.returned or it in labels)
+        if covered and depth >= 2:
+          # o if de dentro cobriu o ramo do de fora: marca sem
+          # gerar obrigação nova (os caminhos de dentro já foram
+          # registrados com o contexto de fora junto)
+          branches[^1].assign = branches[^1].assign.filterIt(
+            it.label != branches[^1].label)
+          branches[^1].assign.add ("covered",
+            branches[^1].label, "", newSeq[string]())
+        if depth == 1:
+          # só o if mais externo decide o caminho que cai no fim;
+          # e só dispensa esse caminho fora de loop (dentro de for
+          # o loop pode rodar zero vezes e o if nunca executar)
+          if covered and loops.len == 0:
+            branchCovered = true
+            fallthroughCtx = @[]
+          elif br.assign.len > 0:
+            fallthroughCtx = br.conds.mapIt("not (" & it & ")")
+            if br.hasElse: fallthroughCtx = @[br.conds[0]]
+          elif br.returned.len > 0 and not br.hasElse:
+            fallthroughCtx = br.conds.mapIt("not (" & it & ")")
+          elif br.returned.len > 0 and br.hasElse and
+               "else" notin br.returned:
+            fallthroughCtx = br.conds.mapIt("not (" & it & ")")
 
-    template closeForsAt(nextIndent: int) =
-      while forScopes.len > 0 and nextIndent <= forScopes[^1].indent:
-        if ifIndent > forScopes[^1].indent: closeBranch()
-        let scope = forScopes.pop()
-        facts = scope.facts
-        resultExpr = scope.resultExpr
+    template popLoop() =
+      ## fecha o for mais interno restaurando os fatos de antes
+      ## dele: fato nascido dentro do loop não vale depois (pode
+      ## ter rodado zero vezes, e variável mudada lá dentro pode
+      ## ter outro valor aqui fora) — escopo do PR #4
+      if loops.len > 0:
+        let lp = loops[^1]
+        discard loops.pop()
+        facts = lp.savedFacts
+        resultExpr = lp.savedResultExpr
+
+    template closeContexts(threshold: int, inclusive: bool) =
+      ## fecha if/for abertos na indentação da linha corrente ou
+      ## mais fundo, do mais interno pro mais externo
+      while true:
+        let bIn = branches.len > 0 and
+          (branches[^1].indent > threshold or
+           (inclusive and branches[^1].indent == threshold))
+        let lIn = loops.len > 0 and
+          (loops[^1].indent > threshold or
+           (inclusive and loops[^1].indent == threshold))
+        if bIn and (not lIn or
+                    branches[^1].indent >= loops[^1].indent):
+          closeBranch()
+        elif lIn:
+          popLoop()
+        else:
+          break
+
+    template trackUpdate(line: string) =
+      ## depois de uma linha que muda uma variável: registra a
+      ## mudança em todos os blocos abertos e apaga os fatos de
+      ## contexto que falam dela (condição de if e limite de for
+      ## descrevem o valor de antes da atribuição)
+      let (mt, _, mok) = updateOf(line)
+      if mok:
+        for b in branches.mitems:
+          if mt notin b.modified: b.modified.add mt
+          b.ctx = withoutMentioning(b.ctx, mt)
+        for l in loops.mitems:
+          if mt notin l.modified: l.modified.add mt
+          l.ctx = withoutMentioning(l.ctx, mt)
 
     var bi = 0
     while bi < p.body.len:
       let (lineNo, indent, line) = p.body[bi]
       inc bi
-      closeForsAt(indent)
+      if line.startsWith("elif ") or line.startsWith("else"):
+        # fecha blocos mais fundos que o else (if/for de dentro do
+        # ramo anterior); o if dono do else é o do topo da pilha
+        closeContexts(indent, false)
+        if branches.len > 0 and branches[^1].indent == indent:
+          # else/elif: vale a negação das condições anteriores,
+          # junto do contexto dos blocos de fora
+          facts = branches[^1].preFacts
+          let negs = branches[^1].conds.mapIt("not (" & it & ")")
+          if line.startsWith("elif "):
+            let cond = line[5..^1].strip(chars = {':', ' '})
+            inBranchNow = false
+            emitLine(lineNo, cond, baseCtx & facts & loopCtxAll() &
+                     branchCtxOuter() & negs, false)
+            branches[^1].ctx = negs & @[cond]
+            branches[^1].conds.add cond
+            branches[^1].label = "elif"
+          else:
+            branches[^1].ctx = negs
+            branches[^1].label = "else"
+            branches[^1].hasElse = true
+          continue
+      # qualquer outra linha fecha os blocos abertos na mesma
+      # indentação ou mais fundo (irmão anterior, bloco encerrado);
+      # os de fora, com indentação menor, continuam valendo
+      closeContexts(indent, true)
       if line.startsWith("for "):
-        # fatia 9: for depois de uma guarda fecha o ramo antes,
-        # pra negação da guarda valer dentro do loop
-        if ifIndent >= 0 and indent <= ifIndent: closeBranch()
         # for i in 0 ..< a.len:   |   for i in 0 .. a.len-1:
-        # Um for pode executar zero ou varias voltas. Fatos de uma
-        # atribuicao no corpo nao valem na entrada de outra volta nem
-        # apos o loop; os limites do iterador so valem no bloco.
-        var modified: seq[string] = @[]
-        var scan = bi
-        while scan < p.body.len and p.body[scan].indent > indent:
-          let (t, _, okU) = updateOf(p.body[scan].text)
-          if okU and t notin modified: modified.add t
-          inc scan
-        for m in modified:
-          facts.dropFactsAbout(m)
-          if m == "result" or mentionsVar(resultExpr, m):
-            resultExpr = ""
-        if "result" in modified:
-          # Atribuições anteriores podem ser sobrescritas, retornos não.
-          ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
-          branchCovered = false
-          fallthroughCtx = @[]
-        forScopes.add (indent, facts, resultExpr)
+        # a linha do for também é conferida (conta/acesso no limite)
+        inBranchNow = false
+        emitLine(lineNo, line, baseCtx & facts & loopCtxAll() &
+                 branchCtxAll(), false)
+        var ctx: seq[string] = @[]
+        var varName = ""
         let inIdx = line.find(" in ")
         if inIdx >= 0:
           let rest = line[inIdx+4 .. ^1].strip(chars = {':', ' '})
-          let varName = line[4..<inIdx].strip()
-          facts.dropFactsAbout(varName)
+          varName = line[4..<inIdx].strip()
           if "..<" in rest:
             let parts = rest.split("..<")
-            facts.add varName & " >= " & parts[0].strip()
-            facts.add varName & " < " & parts[1].strip()
+            ctx.add varName & " >= " & parts[0].strip()
+            ctx.add varName & " < " & parts[1].strip()
           elif ".." in rest:
             let parts = rest.split("..")
-            facts.add varName & " >= " & parts[0].strip()
-            facts.add varName & " <= " & parts[1].strip()
+            ctx.add varName & " >= " & parts[0].strip()
+            ctx.add varName & " <= " & parts[1].strip()
+        # escopo do PR #4: um for pode rodar zero ou várias voltas.
+        # Fato sobre variável que o corpo muda não vale na entrada
+        # de outra volta nem depois do loop; escrita em result no
+        # corpo invalida o valor de antes (caminho de zero voltas
+        # continua conferido, sem inventar caminho do loop).
+        var bodyModified: seq[string] = @[]
+        var scan = bi
+        while scan < p.body.len and p.body[scan].indent > indent:
+          let (t, _, okU) = updateOf(p.body[scan].text)
+          if okU and t notin bodyModified: bodyModified.add t
+          inc scan
+        for m in bodyModified:
+          facts.dropFactsAbout(m)
+          if m == "result" or mentionsVar(resultExpr, m):
+            resultExpr = ""
+        if varName.len > 0: facts.dropFactsAbout(varName)
+        if "result" in bodyModified:
+          ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
+          branchCovered = false
+          fallthroughCtx = @[]
+        loops.add LoopState(indent: indent, varName: varName,
+                            ctx: ctx, modified: @[],
+                            savedFacts: facts,
+                            savedResultExpr: resultExpr)
         continue
       if line.startsWith("while "):
-        if ifIndent >= 0 and indent <= ifIndent: closeBranch()
         # while cond:  +  {.invariant: expr.} na 1ª linha do bloco
-        # (ou na própria linha do while)
+        # (ou na própria linha do while). Dentro de if/for o
+        # contexto de fora vale na entrada e no corpo (fatia 10);
+        # dentro de while continua avisado (corpo lido em bloco).
         var cond = line[6..^1].strip()
         var invariant = extractPragma(line, "invariant")
         if invariant.len > 0:
@@ -913,19 +1070,23 @@ proc obligations*(src: string): seq[Obligation] =
               invariant = extractPragma(bl.text, "invariant")
           else:
             bodyLines.add bl
-        # variáveis que o loop muda: fato antigo sobre elas não vale dentro
+        # variáveis que o loop muda: fato antigo sobre elas não vale
+        # dentro, nem contexto de fora que fale delas
         var modified: seq[string] = @[]
         for bl in bodyLines:
           let (t, _, okU) = updateOf(bl.text)
           if okU and t notin modified: modified.add t
         var stableFacts = facts
         for m in modified: stableFacts.dropFactsAbout(m)
+        var outerCtx = loopCtxAll() & branchCtxAll()
+        for m in modified:
+          outerCtx = withoutMentioning(outerCtx, m)
         if invariant.len > 0:
-          # 1) invariante vale na entrada (com os fatos de antes do loop)
+          # 1) invariante vale na entrada (com os fatos de antes)
           result.add Obligation(
             desc: "linha " & $lineNo & ": invariante vale na entrada" &
                   " do while",
-            context: baseCtx & facts,
+            context: baseCtx & facts & loopCtxAll() & branchCtxAll(),
             goal: invariant)
           # 2) invariante se mantém: compõe os efeitos do corpo em
           # termos das variáveis da entrada da volta e aplica de uma
@@ -942,90 +1103,97 @@ proc obligations*(src: string): seq[Obligation] =
           let invAfter = substitute(invariant, composed)
           result.add Obligation(
             desc: "linha " & $lineNo & ": invariante se mantém no while",
-            context: baseCtx & stableFacts & @[invariant, cond],
+            context: baseCtx & stableFacts & outerCtx &
+                     @[invariant, cond],
             goal: invAfter)
-        # 3) dentro do loop valem invariante + condição
-        var innerCtx = baseCtx & stableFacts & @[cond]
+        # 3) dentro do loop valem invariante + condição + fora
+        var innerCtx = baseCtx & stableFacts & outerCtx & @[cond]
         if invariant.len > 0: innerCtx.add invariant
-        # fatia 9: condição também gera obrigação de índice e de
-        # contrato de chamada, não só de aritmética
+        # condição também gera obrigação de índice e de contrato
         inBranchNow = false
-        emitLine(lineNo, cond, baseCtx & facts, false)
+        emitLine(lineNo, cond, baseCtx & facts & loopCtxAll() &
+                 branchCtxAll(), false)
         for bl in bodyLines:
+          # result atribuído/devolvido dentro do while é caminho de
+          # ensures (antes o ensures só via o valor de antes do loop)
+          let (rt, rrhs, rok) = parseAssignment(bl.text)
+          if rok and rt == "result":
+            ensuresPaths.add ("assign", "while", rrhs, innerCtx)
+            branchCovered = false
+          elif bl.text.startsWith("return "):
+            ensuresPaths.add ("return", "while",
+                              bl.text[7..^1].strip(), innerCtx)
           emitLine(bl.lineNo, bl.text, innerCtx, false)
+          # atribuição apaga do contexto do corpo o que fala da
+          # variável mudada (condição/invariante descrevem a volta
+          # na entrada, não depois de `i = 9999`)
+          let (mt, _, mok) = updateOf(bl.text)
+          if mok:
+            innerCtx = withoutMentioning(innerCtx, mt)
         # depois do loop, fato sobre variável mudada não vale mais;
         # o invariante continua valendo (se o loop termina)
-        for m in modified: facts.dropFactsAbout(m)
+        for m in modified:
+          facts.dropFactsAbout(m)
+          for b in branches.mitems:
+            if m notin b.modified: b.modified.add m
+          for l in loops.mitems:
+            if m notin l.modified: l.modified.add m
         if invariant.len > 0: facts.add invariant
         continue
       if line.startsWith("if "):
-        closeBranch()
         let cond = line[3..^1].strip(chars = {':', ' '})
-        # fatia 9: `if s[i + k] != lit[k]:` confere os dois índices
+        # acesso na condição confere índice (fatia 9), com o
+        # contexto dos blocos de fora junto (fatia 10)
         inBranchNow = false
-        emitLine(lineNo, cond, baseCtx & facts, false)
-        branchConds = @[cond]
-        branchLabel = "if"
-        preBranchFacts = facts
-        ifCtx = @[cond]
-        ifIndent = indent
+        emitLine(lineNo, cond, baseCtx & facts & loopCtxAll() &
+                 branchCtxAll(), false)
+        branches.add BranchState(indent: indent, conds: @[cond],
+          label: "if", preFacts: facts, modified: @[], assign: @[],
+          hasElse: false, returned: @[], ctx: @[cond])
         continue
-      if (line.startsWith("elif ") or line.startsWith("else")) and
-         ifIndent >= 0 and indent == ifIndent:
-        # else/elif: vale a negação das condições anteriores
-        facts = preBranchFacts
-        if line.startsWith("elif "):
-          let cond = line[5..^1].strip(chars = {':', ' '})
-          inBranchNow = false
-          emitLine(lineNo, cond, baseCtx & facts &
-                   branchConds.mapIt("not (" & it & ")"), false)
-          ifCtx = branchConds.mapIt("not (" & it & ")") & @[cond]
-          branchConds.add cond
-          branchLabel = "elif"
-        else:
-          ifCtx = branchConds.mapIt("not (" & it & ")")
-          branchLabel = "else"
-          branchHasElse = true
-        continue
-      if ifIndent >= 0 and indent <= ifIndent:
-        closeBranch()
-      inBranchNow = ifIndent >= 0 and indent > ifIndent
-      if inBranchNow:
-        let (mt, _, mok) = updateOf(line)
-        if mok and mt notin branchModified: branchModified.add mt
+      inBranchNow = branches.len > 0
       if line.startsWith("{.assume:"):
-        # fatia 4: fato assumido daqui pra frente (ex.: faixa dos
-        # elementos dentro do loop). Quem escreve assume assume o
-        # risco: a prova vale se o fato for verdade.
+        # fato assumido daqui pra frente (ex.: faixa dos elementos
+        # dentro do loop). Quem escreve assume assume o risco: a
+        # prova vale se o fato for verdade.
         let assumed = extractPragma(line, "assume")
         if assumed.len > 0: facts.add assumed
         continue
       if line.startsWith("return "):
         let expr = line[7..^1].strip()
-        if inBranchNow or forScopes.len > 0:
-          # O return sai do proc, mas o for também pode não executar.
-          let label = if inBranchNow: branchLabel else: "for"
-          ensuresPaths.add ("return", label, expr, facts & ifCtx)
-          if forScopes.len == 0 and branchLabel notin branchReturned:
-            branchReturned.add branchLabel
+        if inBranchNow or loops.len > 0:
+          let lbl = if branches.len > 0: branches[^1].label
+                    else: "for"
+          ensuresPaths.add ("return", lbl, expr,
+                            facts & branchCtxAll() & loopCtxAll())
+          if branches.len > 0 and
+             branches[^1].label notin branches[^1].returned:
+            branches[^1].returned.add branches[^1].label
         else:
           resultExpr = expr
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
           branchCovered = false
-        emitLine(lineNo, line, baseCtx & facts & ifCtx, true)
+        emitLine(lineNo, line, baseCtx & facts & loopCtxAll() &
+                 branchCtxAll(), true)
         continue
       let (aTarget, aRhs, aOk) = parseAssignment(line)
-      # Um if/else no for só cobre a volta atual, nunca o caminho vazio.
-      if forScopes.len == 0 and aOk and aTarget == "result":
+      # result dentro de for não vira caminho próprio: a entrada
+      # do loop já invalidou o valor de antes e o caminho que
+      # sobra (zero voltas / valor desconhecido) é conferido no
+      # fim — conservador, nunca prova errado (PR #4)
+      if loops.len == 0 and aOk and aTarget == "result":
         if inBranchNow:
-          branchAssign = branchAssign.filterIt(it.label != branchLabel)
-          branchAssign.add ("assign", branchLabel, aRhs, facts & ifCtx)
+          branches[^1].assign = branches[^1].assign.filterIt(
+            it.label != branches[^1].label)
+          branches[^1].assign.add ("assign", branches[^1].label,
+            aRhs, facts & branchCtxAll() & loopCtxAll())
         else:
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
           branchCovered = false
-      emitLine(lineNo, line, baseCtx & facts & ifCtx, true)
-    closeForsAt(0)
-    closeBranch()
+      emitLine(lineNo, line, baseCtx & facts & loopCtxAll() &
+               branchCtxAll(), true)
+      trackUpdate(line)
+    closeContexts(-1, true)
 
     # FATIA 2+3: ensures gera obrigação no retorno — uma por caminho
     # quando há if/else devolvendo/atribuindo valores diferentes
@@ -1360,7 +1528,11 @@ proc uncheckedParts*(src: string): seq[string] =
     inc procBodyLines
     let fw = firstWord(line)
     let isElseElif = fw in ["elif", "else"]
-    if not isElseElif:
+    if isElseElif:
+      # else/elif fecha os blocos mais fundos; o dono é o if do topo
+      while stack.len > 0 and stack[^1].indent > indent:
+        discard stack.pop()
+    else:
       while stack.len > 0 and stack[^1].indent >= indent:
         discard stack.pop()
     elemRanges = elemRanges.filterIt(it.depth <= stack.len)
@@ -1415,12 +1587,14 @@ proc uncheckedParts*(src: string): seq[string] =
              "garantido", trecho)
       stack.add (indent, "for", 0)
     elif fw == "while":
+      # fatia 10: while dentro de if/for enxerga o contexto de
+      # fora; dentro de while o corpo é lido em bloco e avisa
       var nested = false
       for b in stack:
-        if b.kind in ["while", "if", "for"]: nested = true
+        if b.kind == "while": nested = true
       if nested:
-        warn(lineNo, "`while` aninhado não é conferido com o " &
-             "contexto do bloco de fora", trecho)
+        warn(lineNo, "`while` dentro de `while` não é conferido " &
+             "com o contexto do bloco de fora", trecho)
       if "invariant:" in line:
         for (arr, ix) in findAccesses(
             extractPragma(line, "invariant")):
@@ -1429,12 +1603,14 @@ proc uncheckedParts*(src: string): seq[string] =
       for (arr, ix) in findAccesses(line):
         elemRanges.add (arr & "[" & ix & "]", stack.len)
     elif fw == "if":
+      # fatia 10: if dentro de if/for enxerga o contexto de fora;
+      # dentro de while o corpo é lido em bloco e avisa
       var nested = false
       for b in stack:
-        if b.kind in ["while", "if"]: nested = true
+        if b.kind == "while": nested = true
       if nested:
-        warn(lineNo, "`if` aninhado não é conferido com o " &
-             "contexto do bloco de fora", trecho)
+        warn(lineNo, "`if` dentro de `while` não é conferido com " &
+             "o contexto do bloco de fora", trecho)
       stack.add (indent, "if", 0)
       for (arr, ix) in findAccesses(line):
         elemRanges.add (arr & "[" & ix & "]", stack.len)

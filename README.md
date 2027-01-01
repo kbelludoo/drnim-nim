@@ -248,6 +248,35 @@ Resultado medido: `examples/fatia9_fjliteral_original.nim`
 não conferidos, exit 0**. Suíte com **115 checks** verdes
 (104 das fatias 1-8 + 11 novos, Nim 2.4.4).
 
+## O que a fatia 10 adicionou (testado, 2027-01-01)
+
+**Contexto aninhado.** Antes, `if` dentro de `if` perdia a
+condição do bloco de fora (e era avisado como não conferido) —
+código válido refutava. Agora os contextos abertos ficam numa
+pilha por indentação e a linha corrente enxerga todos os
+blocos que a contêm: `if`/`for` aninhados em qualquer
+combinação e `while` dentro de `if`/`for` provam com o
+contexto de fora junto. O escopo de `for` que entrou pelo
+PR #4 (iterador sombreado renomeado, fato de dentro do loop
+não vaza, caminho de zero voltas conferido) continua valendo.
+
+Junto vieram as proteções que o contexto mais fundo exige:
+
+- **Atribuir apaga o fato**: condição de `if` e limite de `for`
+  descrevem o valor de antes; depois de `i = 9999` dentro da
+  guarda, o `a[i]` seguinte refuta como deve. Fato com `and`
+  perde só o pedaço que fala da variável mudada.
+- **Cobertura honesta**: `if/else` de dentro cobrindo os dois
+  ramos não dispensa o caminho do fim do `if` de fora, e
+  `if/else` dentro de `for` não dispensa o caminho de zero
+  voltas. Guarda com `return` aninhada dentro de outro `if`
+  deixa a negação valendo no resto do ramo de fora.
+
+Resultado medido: `examples/fatia10_aninhado.nim` **8/8
+provadas, 0 não conferidos, exit 0** (busca com guarda
+aninhada + matriz com `for` dentro de `for`). Suíte com
+**175 checks** verdes (168 até o PR #4 + 7 novos, Nim 2.4.4).
+
 ## Como rodar
 
 ```sh
@@ -269,6 +298,7 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia8_chamada_com_faixa.nim  # 5 provadas, exit 0
 ./drnim_nim examples/fatia9_fjliteral_original.nim  # 4 refutadas, exit 1
 ./drnim_nim examples/fatia9_fjliteral_contrato.nim  # 8 provadas, exit 0
+./drnim_nim examples/fatia10_aninhado.nim      # 8 provadas, exit 0
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -277,7 +307,7 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-9)
+## Formato aceito (subset das fatias 1-10)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -286,9 +316,10 @@ o `z3` do PATH; troque com
   (`let x = g()`).
 - Corpo com `for i in 0 ..< x.len:` (ou `..`), `while cond:` com
   `{.invariant: expressão.}` na primeira linha do bloco, `if/elif/else`
-  de um nível (else com a condição negada; `ensures` conferido por
-  caminho; guarda com `return` no topo do proc deixa a negação
-  valendo depois; acesso na condição também gera obrigação),
+  aninhável com `for` em qualquer combinação (else com a condição
+  negada; `ensures` conferido por caminho; guarda com `return` no
+  topo do proc ou dentro de outro `if` deixa a negação valendo
+  depois; acesso na condição também gera obrigação),
   acessos `x[expr]`, atribuições simples (`let/var x = expr`,
   `inc/dec x`, `x += expr`, `x -= expr` — acumulação e incremento
   geram obrigação de overflow) e chamadas a procs com contrato.
@@ -324,19 +355,21 @@ o `z3` do PATH; troque com
   a conta é avisada. A faixa vale pro acesso exato escrito (`a[i]`
   não cobre `a[j]`). Divisão é só `div`/`mod` de inteiro (o `/` de
   float fica fora).
-- `if/else` só um nível, sem aninhar e com no máximo um `elif` com
-  atribuição a `result`; `while` dentro de `while` e
-  `break/continue` ainda não entram. Atribuição dentro do `while` não
-  vira fato pras voltas seguintes — só o invariante carrega informação
-  de uma volta pra outra, que é o desenho certo, mas exige escrever o
-  invariante completo.
+- `while` dentro de `while`, `if`/`for` dentro de `while` e
+  `break/continue` ainda não entram (avisados). No máximo um `elif`
+  com atribuição a `result` por `if`. Atribuição dentro do `while`
+  não vira fato pras voltas seguintes — só o invariante carrega
+  informação de uma volta pra outra, que é o desenho certo, mas exige
+  escrever o invariante completo. Escrita em `result` dentro de
+  `for` invalida o valor de antes e o `ensures` refuta em vez de
+  provar errado (conservador).
 - Contrato fraco prova pouco: se a regra escrita estiver errada, a prova
   garante a regra errada. Quem revisa a regra continua sendo gente.
 - Depende do binário do Z3 instalado fora do projeto.
 
 ## Próximas fatias (na ordem)
 
-1. `if/else` aninhado e `while` dentro de `while` com contexto do
-   bloco de fora — hoje avisados como não conferidos.
-2. Aplicar num trecho real da montadora (PoE2), no molde das
+1. Aplicar num trecho real da montadora (PoE2), no molde das
    fatias 7 e 9.
+2. `while` dentro de `while` e `if`/`for` dentro de `while` com
+   contexto do bloco de fora — hoje avisados como não conferidos.
