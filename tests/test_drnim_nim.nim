@@ -620,4 +620,218 @@ proc usa(a: array[3, int], i: int): int =
 """).len == 0,
       "array[3, int] e parametro agrupado sem aviso falso")
 
+# Regressões de escopo do for: o solver deve refutar programas que
+# têm uma divisão por zero alcançável, inclusive se o loop for vazio.
+let forEscopo = obligations("""
+proc vazio(a: int): int =
+  for i in 0 ..< 0:
+    discard
+  result = 10 div a
+
+proc atribuicao(n: int): int =
+  var d = 0
+  for i in 0 ..< n:
+    d = 1
+  result = 10 div d
+
+proc outraVolta() =
+  var d = 1
+  for i in 0 ..< 2:
+    echo 10 div d
+    d = 0
+
+proc seguro(a: int): int {.requires: a > 0.} =
+  for i in 0 ..< 0:
+    discard
+  result = 10 div a
+""")
+check(forEscopo.len == 4, "for: quatro obrigacoes de divisao")
+for i, ob in forEscopo:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if i < 3:
+    check(not ok and cex.len > 0, "for: contraexemplo real " & $i)
+  else:
+    check(ok, "for: preserva requires valido apos o loop")
+
+# Oraculo independente: o compilador/runtime Nim confirma os tres
+# contraexemplos. Nao dependem de um resultado esperado do Z3.
+proc runtimeVazio(a: int): int =
+  for i in 0 ..< 0:
+    discard
+  result = 10 div a
+proc runtimeAtribuicao(n: int): int =
+  var d = 0
+  for i in 0 ..< n:
+    d = 1
+  result = 10 div d
+proc runtimeOutraVolta() =
+  var d = 1
+  for i in 0 ..< 2:
+    discard 10 div d
+    d = 0
+for i in 0..2:
+  var rejected = false
+  try:
+    case i
+    of 0: discard runtimeVazio(0)
+    of 1: discard runtimeAtribuicao(0)
+    else: runtimeOutraVolta()
+  except DivByZeroDefect:
+    rejected = true
+  check(rejected, "oraculo Nim: DivByZeroDefect " & $i)
+
+# PR #4: conferir a quantidade de obrigações e exigir um modelo real
+# para cada refutação. Erro de execução do solver não é contraexemplo.
+proc checkFor(src: string, expected: openArray[bool], name: string) =
+  let obs = obligations(src)
+  check(uncheckedParts(src).len == 0 and obs.len == expected.len,
+        "for: cobertura de " & name)
+  for i, ob in obs:
+    let (ok, model) = checkWithZ3(ob, z3)
+    check(ok == expected[i] and (ok or model.startsWith("((")),
+          "for: " & name & " / " & ob.desc)
+
+checkFor("""
+proc aninhado(a: openArray[int]) =
+  for i in 0 ..< a.len:
+    let d = 1
+    for j in 0 ..< a.len:
+      discard a[i] div d
+      discard a[j]
+    discard a[i] div d
+""", [true, true, true, true, true], "fatos e limites dentro e depois")
+
+checkFor("""
+proc sombra() =
+  for i in 1 .. 2:
+    for i in 0 ..< 1:
+      discard 10 div i
+    discard 10 div i
+""", [false, true], "iterador homônimo esconde o externo e depois sai")
+
+checkFor("""
+proc varios(d: int) =
+  for i in 1 .. 2:
+    for j in 1 .. 2:
+      for k in 0 ..< 0:
+        discard
+    for m in 1 .. 2:
+      discard 10 div i
+  discard 10 div d
+""", [true, false], "dedent múltiplo e laços irmãos sem vazamento")
+
+checkFor("""
+proc muda() =
+  for i in 0 ..< 2:
+    var d = 1
+    for j in 0 ..< 2:
+      discard 10 div d
+      d = 0
+    discard 10 div d
+""", [false, false], "mutação interna invalida entrada e saída")
+
+checkFor("""
+proc constante(): int {.ensures: result == 1.} =
+  result = 1
+  for i in 0 ..< 2:
+    let local = i
+    discard local
+""", [true], "result constante e declaração local")
+
+checkFor("""
+proc indep(x: int): int {.ensures: result == x.} =
+  result = x
+  var xx = 0
+  for i in 0 ..< 2:
+    for j in 0 ..< 2:
+      xx = j
+""", [true], "result depende de x, não de xx, até o fim do proc")
+
+checkFor("""
+proc dependente(): int {.ensures: result == 1.} =
+  var x = 0
+  result = x
+  for i in 0 ..< 1:
+    x = 1
+  x = 1
+""", [false], "result não pode ser reinterpretado com o novo x")
+
+checkFor("""
+proc antes(): int {.ensures: result == 1.} =
+  var x = 0
+  result = x
+  x = 1
+  for i in 0 ..< 1:
+    let local = i
+""", [false], "dependência alterada antes do for")
+
+checkFor("""
+proc escrito(): int {.ensures: result == 1.} =
+  result = 1
+  for i in 0 ..< 1:
+    for j in 0 ..< 1:
+      result = 2
+""", [false], "escrita em result no laço interno")
+
+checkFor("""
+proc cedo(): int {.ensures: result == 1.} =
+  result = 1
+  for i in 0 ..< 1:
+    let local = i
+    return 2
+""", [false, true], "return direto tem caminho próprio")
+
+checkFor("""
+proc vazio(): int {.ensures: result == 1.} =
+  result = 0
+  for i in 0 ..< 0:
+    if i == 1:
+      result = 1
+    else:
+      result = 1
+""", [false], "if/else interno não cobre zero iterações")
+
+checkFor("""
+proc parametro(i: int) {.requires: i > 0.} =
+  for j in 0 ..< 2:
+    for i in 0 ..< 1:
+      discard 10 div i
+    discard 10 div i
+""", [false, true], "requires do parâmetro não vale para o iterador")
+
+checkFor("""
+proc limite() =
+  for i in 1 .. 2:
+    for i in 0 ..< i:
+      discard 10 div i
+""", [false], "limite do for é avaliado antes de ligar o iterador")
+
+checkFor("""
+proc local(): int {.ensures: result == 1.} =
+  let x = 1
+  result = x
+  for i in 0 ..< 2:
+    let x = 0
+    discard x
+""", [true], "declaração local não muda a dependência externa")
+
+checkFor("""
+proc guarda(a: openArray[int], n: int): int =
+  if n == 0:
+    return 0
+  for i in 0 ..< a.len:
+    for j in 0 ..< a.len:
+      if a[i] == a[j]:
+        discard 10 div n
+    discard a[i]
+""", [true, true, true, true], "guarda e índices na condição aninhada")
+
+checkFor("""
+proc limites(): int {.ensures: result > 0.} =
+  result = 1
+  for i in 1 .. 2:
+    for j in 1 .. 2:
+      return i
+""", [true, true], "return usa limites externos e preserva caminho vazio")
+
 echo "OK total ", checks, " checks"

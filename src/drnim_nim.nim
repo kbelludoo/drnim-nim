@@ -606,12 +606,43 @@ proc arithObligations(line: string,
 const IntLow = "-9223372036854775808"
 const IntHigh = "9223372036854775807"
 
+proc scopeForNames(p: var ProcInfo) =
+  ## O SMT usa nomes planos. Só renomeia identificadores que escondem
+  ## outro no for. Em "for i in 0 ..< i", o limite lê o i de fora.
+  type Binding = tuple[indent: int, isFor: bool, name, alias: string]
+  var bindings: seq[Binding] = @[]
+  for bl in p.body.mitems:
+    while bindings.len > 0 and (bl.indent < bindings[^1].indent or
+        (bindings[^1].isFor and bl.indent == bindings[^1].indent)):
+      discard bindings.pop()
+    let isFor = bl.text.startsWith("for ")
+    var name = ""
+    if isFor and " in " in bl.text:
+      name = bl.text[4 ..< bl.text.find(" in ")].strip()
+    elif bl.text.startsWith("let ") or bl.text.startsWith("var "):
+      name = parseAssignment(bl.text).target
+    # O lado direito ainda enxerga os nomes do escopo anterior.
+    let start = if name.len > 0: bl.text.find(name, 4) + name.len else: 0
+    var tail = bl.text[start..^1]
+    for b in bindings.reversed:
+      if b.alias != b.name:
+        tail = tail.replaceWord(b.name, b.alias)
+    if name.len == 0:
+      bl.text = tail
+      continue
+    let shadow = (isFor or bindings.anyIt(it.isFor)) and
+                 (name in p.params or bindings.anyIt(it.name == name))
+    let alias = if shadow: "__for_" & $bl.lineNo & "_" & name else: name
+    bl.text = bl.text[0 ..< start - name.len] & alias & tail
+    bindings.add (bl.indent, isFor, name, alias)
+
 proc obligations*(src: string): seq[Obligation] =
-  let procs = parseProcs(src)
+  var procs = parseProcs(src)
   var byName = initTable[string, ProcInfo]()
   for p in procs: byName[p.name] = p
 
-  for p in procs:
+  for p in procs.mitems:
+    scopeForNames(p)
     var baseCtx: seq[string] = @[]
     # tamanhos nunca negativos e len é int (fatia 5: o teto é o que
     # prova `inc i` quando a condição diz `i < x.len`)
@@ -724,13 +755,18 @@ proc obligations*(src: string): seq[Obligation] =
         let (updTarget, updExpr, isUpdate) = updateOf(line)
         if isUpdate:
           facts.dropFactsAbout(updTarget)
+          # Não reavaliar um result antigo com o valor novo de uma dependência.
+          if mentionsVar(resultExpr, updTarget): resultExpr = ""
           if updTarget == "result" and not inBranchNow:
             resultExpr = updExpr
           elif isAssign and findCalls(rhs, byName, p.name).len == 0:
             facts.add target & " == (" & rhs & ")"
         for f in freshFacts: facts.add f
 
-    var loopCtx: seq[string] = @[]   # contexto do for corrente
+    # Os limites do iterador são fatos locais. Ao sair, restauramos
+    # só os fatos que continuam válidos mesmo com zero ou várias voltas.
+    type ForScope = tuple[indent: int, facts: seq[string], resultExpr: string]
+    var forScopes: seq[ForScope] = @[]
     var ifCtx: seq[string] = @[]     # contexto do if corrente (1 nível)
     var ifIndent = -1
     var inBranchNow = false          # linha corrente está num ramo if/else
@@ -807,28 +843,55 @@ proc obligations*(src: string): seq[Obligation] =
         branchAssign = @[]; branchModified = @[]
         branchHasElse = false; branchReturned = @[]
 
+    template closeForsAt(nextIndent: int) =
+      while forScopes.len > 0 and nextIndent <= forScopes[^1].indent:
+        if ifIndent > forScopes[^1].indent: closeBranch()
+        let scope = forScopes.pop()
+        facts = scope.facts
+        resultExpr = scope.resultExpr
+
     var bi = 0
     while bi < p.body.len:
       let (lineNo, indent, line) = p.body[bi]
       inc bi
+      closeForsAt(indent)
       if line.startsWith("for "):
         # fatia 9: for depois de uma guarda fecha o ramo antes,
         # pra negação da guarda valer dentro do loop
         if ifIndent >= 0 and indent <= ifIndent: closeBranch()
         # for i in 0 ..< a.len:   |   for i in 0 .. a.len-1:
-        loopCtx = @[]
+        # Um for pode executar zero ou varias voltas. Fatos de uma
+        # atribuicao no corpo nao valem na entrada de outra volta nem
+        # apos o loop; os limites do iterador so valem no bloco.
+        var modified: seq[string] = @[]
+        var scan = bi
+        while scan < p.body.len and p.body[scan].indent > indent:
+          let (t, _, okU) = updateOf(p.body[scan].text)
+          if okU and t notin modified: modified.add t
+          inc scan
+        for m in modified:
+          facts.dropFactsAbout(m)
+          if m == "result" or mentionsVar(resultExpr, m):
+            resultExpr = ""
+        if "result" in modified:
+          # Atribuições anteriores podem ser sobrescritas, retornos não.
+          ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
+          branchCovered = false
+          fallthroughCtx = @[]
+        forScopes.add (indent, facts, resultExpr)
         let inIdx = line.find(" in ")
         if inIdx >= 0:
           let rest = line[inIdx+4 .. ^1].strip(chars = {':', ' '})
           let varName = line[4..<inIdx].strip()
+          facts.dropFactsAbout(varName)
           if "..<" in rest:
             let parts = rest.split("..<")
-            loopCtx.add varName & " >= " & parts[0].strip()
-            loopCtx.add varName & " < " & parts[1].strip()
+            facts.add varName & " >= " & parts[0].strip()
+            facts.add varName & " < " & parts[1].strip()
           elif ".." in rest:
             let parts = rest.split("..")
-            loopCtx.add varName & " >= " & parts[0].strip()
-            loopCtx.add varName & " <= " & parts[1].strip()
+            facts.add varName & " >= " & parts[0].strip()
+            facts.add varName & " <= " & parts[1].strip()
         continue
       if line.startsWith("while "):
         if ifIndent >= 0 and indent <= ifIndent: closeBranch()
@@ -894,14 +957,13 @@ proc obligations*(src: string): seq[Obligation] =
         # o invariante continua valendo (se o loop termina)
         for m in modified: facts.dropFactsAbout(m)
         if invariant.len > 0: facts.add invariant
-        loopCtx = @[]
         continue
       if line.startsWith("if "):
         closeBranch()
         let cond = line[3..^1].strip(chars = {':', ' '})
         # fatia 9: `if s[i + k] != lit[k]:` confere os dois índices
         inBranchNow = false
-        emitLine(lineNo, cond, baseCtx & facts & loopCtx, false)
+        emitLine(lineNo, cond, baseCtx & facts, false)
         branchConds = @[cond]
         branchLabel = "if"
         preBranchFacts = facts
@@ -915,7 +977,7 @@ proc obligations*(src: string): seq[Obligation] =
         if line.startsWith("elif "):
           let cond = line[5..^1].strip(chars = {':', ' '})
           inBranchNow = false
-          emitLine(lineNo, cond, baseCtx & facts & loopCtx &
+          emitLine(lineNo, cond, baseCtx & facts &
                    branchConds.mapIt("not (" & it & ")"), false)
           ifCtx = branchConds.mapIt("not (" & it & ")") & @[cond]
           branchConds.add cond
@@ -940,26 +1002,29 @@ proc obligations*(src: string): seq[Obligation] =
         continue
       if line.startsWith("return "):
         let expr = line[7..^1].strip()
-        if inBranchNow:
-          ensuresPaths.add ("return", branchLabel, expr,
-                            facts & ifCtx)
-          if branchLabel notin branchReturned:
+        if inBranchNow or forScopes.len > 0:
+          # O return sai do proc, mas o for também pode não executar.
+          let label = if inBranchNow: branchLabel else: "for"
+          ensuresPaths.add ("return", label, expr, facts & ifCtx)
+          if forScopes.len == 0 and branchLabel notin branchReturned:
             branchReturned.add branchLabel
         else:
           resultExpr = expr
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
           branchCovered = false
-        emitLine(lineNo, line, baseCtx & facts & loopCtx & ifCtx, true)
+        emitLine(lineNo, line, baseCtx & facts & ifCtx, true)
         continue
       let (aTarget, aRhs, aOk) = parseAssignment(line)
-      if aOk and aTarget == "result":
+      # Um if/else no for só cobre a volta atual, nunca o caminho vazio.
+      if forScopes.len == 0 and aOk and aTarget == "result":
         if inBranchNow:
           branchAssign = branchAssign.filterIt(it.label != branchLabel)
           branchAssign.add ("assign", branchLabel, aRhs, facts & ifCtx)
         else:
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
           branchCovered = false
-      emitLine(lineNo, line, baseCtx & facts & loopCtx & ifCtx, true)
+      emitLine(lineNo, line, baseCtx & facts & ifCtx, true)
+    closeForsAt(0)
     closeBranch()
 
     # FATIA 2+3: ensures gera obrigação no retorno — uma por caminho
