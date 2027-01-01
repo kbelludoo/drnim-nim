@@ -713,10 +713,12 @@ proc obligations*(src: string): seq[Obligation] =
       hasElse: bool
       returned: seq[string]   # rótulos de ramo com return
       ctx: seq[string]        # contexto do ramo corrente
+      loopPaths: seq[EnsPath] # zero voltas de for dentro do ramo
     type LoopState = object
       indent: int
       varName: string
       ctx: seq[string]        # limites da variável do loop
+      zeroCtx: string         # condição de zero voltas do for
       modified: seq[string]   # variáveis mudadas dentro do loop
       savedFacts: seq[string] # fatos de antes do loop (restaurar)
       savedResultExpr: string
@@ -872,9 +874,12 @@ proc obligations*(src: string): seq[Obligation] =
         # um for entre o if de fora e este, não propaga: o loop
         # pode rodar zero vezes e a guarda nunca ter sido lida.
         var loopBetween = false
+        var firstLoopBetween = -1
         if depth >= 2:
-          for l in loops:
-            if l.indent > branches[^1].indent: loopBetween = true
+          for li, l in loops:
+            if l.indent > branches[^1].indent:
+              loopBetween = true
+              if firstLoopBetween < 0: firstLoopBetween = li
         if (br.indent == bodyIndent or
             (depth >= 2 and not loopBetween)) and
            br.returned.len > 0 and br.conds.len > 0:
@@ -907,7 +912,7 @@ proc obligations*(src: string): seq[Obligation] =
         if br.hasElse: leaves.add "else"
         let covered = br.hasElse and leaves.allIt(
           it in br.returned or it in labels)
-        if covered and depth >= 2:
+        if covered and depth >= 2 and not loopBetween:
           # o if de dentro cobriu o ramo do de fora: marca sem
           # gerar obrigação nova (os caminhos de dentro já foram
           # registrados com o contexto de fora junto)
@@ -915,11 +920,34 @@ proc obligations*(src: string): seq[Obligation] =
             it.label != branches[^1].label)
           branches[^1].assign.add ("covered",
             branches[^1].label, "", newSeq[string]())
+        elif covered and depth >= 2 and loopBetween:
+          # if/else coberto dentro de for NÃO cobre o ramo de
+          # fora: com zero voltas ele nunca executa e o caminho
+          # cai no fim com o result de antes do loop. Registra
+          # esse caminho com a condição exata de zero voltas do
+          # for mais externo entre os dois ifs (review PR #5).
+          let lp = loops[firstLoopBetween]
+          var expr = lp.savedResultExpr
+          if expr.len == 0: expr = "result"
+          branches[^1].loopPaths.add ("fallthrough",
+            branches[^1].label, expr,
+            lp.savedFacts & branches[^1].ctx & @[lp.zeroCtx])
+        if depth >= 2 and br.loopPaths.len > 0:
+          # caminho de zero voltas de um if mais interno continua
+          # existindo no ramo que o contém
+          for pa in br.loopPaths:
+            branches[^1].loopPaths.add pa
         if depth == 1:
+          for pa in br.loopPaths: ensuresPaths.add pa
+          let loopLabels = br.loopPaths.mapIt(it.label)
+          let effectiveCovered = br.hasElse and leaves.allIt(
+            it in br.returned or it in labels or it in loopLabels)
           # só o if mais externo decide o caminho que cai no fim;
           # e só dispensa esse caminho fora de loop (dentro de for
-          # o loop pode rodar zero vezes e o if nunca executar)
-          if covered and loops.len == 0:
+          # o loop pode rodar zero vezes e o if nunca executar).
+          # Ramo coberto só dentro de for entra como caminho de
+          # zero voltas acima, não como cobertura do ramo.
+          if effectiveCovered and loops.len == 0:
             branchCovered = true
             fallthroughCtx = @[]
           elif br.assign.len > 0:
@@ -1012,6 +1040,7 @@ proc obligations*(src: string): seq[Obligation] =
                  branchCtxAll(), false)
         var ctx: seq[string] = @[]
         var varName = ""
+        var zeroCtx = "0 == 0"  # forma desconhecida: zero voltas possível
         let inIdx = line.find(" in ")
         if inIdx >= 0:
           let rest = line[inIdx+4 .. ^1].strip(chars = {':', ' '})
@@ -1020,10 +1049,14 @@ proc obligations*(src: string): seq[Obligation] =
             let parts = rest.split("..<")
             ctx.add varName & " >= " & parts[0].strip()
             ctx.add varName & " < " & parts[1].strip()
+            zeroCtx = "(" & parts[1].strip() & ") <= (" &
+                      parts[0].strip() & ")"
           elif ".." in rest:
             let parts = rest.split("..")
             ctx.add varName & " >= " & parts[0].strip()
             ctx.add varName & " <= " & parts[1].strip()
+            zeroCtx = "(" & parts[1].strip() & ") < (" &
+                      parts[0].strip() & ")"
         # escopo do PR #4: um for pode rodar zero ou várias voltas.
         # Fato sobre variável que o corpo muda não vale na entrada
         # de outra volta nem depois do loop; escrita em result no
@@ -1045,7 +1078,7 @@ proc obligations*(src: string): seq[Obligation] =
           branchCovered = false
           fallthroughCtx = @[]
         loops.add LoopState(indent: indent, varName: varName,
-                            ctx: ctx, modified: @[],
+                            ctx: ctx, zeroCtx: zeroCtx, modified: @[],
                             savedFacts: facts,
                             savedResultExpr: resultExpr)
         continue
@@ -1149,7 +1182,8 @@ proc obligations*(src: string): seq[Obligation] =
                  branchCtxAll(), false)
         branches.add BranchState(indent: indent, conds: @[cond],
           label: "if", preFacts: facts, modified: @[], assign: @[],
-          hasElse: false, returned: @[], ctx: @[cond])
+          hasElse: false, returned: @[], ctx: @[cond],
+          loopPaths: @[])
         continue
       inBranchNow = branches.len > 0
       if line.startsWith("{.assume:"):
@@ -1169,6 +1203,11 @@ proc obligations*(src: string): seq[Obligation] =
           if branches.len > 0 and
              branches[^1].label notin branches[^1].returned:
             branches[^1].returned.add branches[^1].label
+          if branches.len > 0 and loops.len == 0:
+            # return no ramo depois do for cobre também o
+            # caminho de zero voltas registrado nele
+            branches[^1].loopPaths = branches[^1].loopPaths.filterIt(
+              it.label != branches[^1].label)
         else:
           resultExpr = expr
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
@@ -1187,6 +1226,8 @@ proc obligations*(src: string): seq[Obligation] =
             it.label != branches[^1].label)
           branches[^1].assign.add ("assign", branches[^1].label,
             aRhs, facts & branchCtxAll() & loopCtxAll())
+          branches[^1].loopPaths = branches[^1].loopPaths.filterIt(
+            it.label != branches[^1].label)
         else:
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
           branchCovered = false

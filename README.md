@@ -271,11 +271,17 @@ Junto vieram as proteções que o contexto mais fundo exige:
   `if/else` dentro de `for` não dispensa o caminho de zero
   voltas. Guarda com `return` aninhada dentro de outro `if`
   deixa a negação valendo no resto do ramo de fora.
+- **Zero voltas dentro de ramo**: `if/else` coberto dentro de
+  `for` dentro de `if`/`else` não cobre o ramo de fora; o
+  caminho de zero voltas entra como obrigação própria com a
+  condição exata do `for` (`a.len <= 0` em `0 ..< a.len`), o
+  `result` de antes do loop e o contexto do ramo. Com
+  `requires: a.len > 0` esse caminho é impossível e prova.
 
 Resultado medido: `examples/fatia10_aninhado.nim` **8/8
 provadas, 0 não conferidos, exit 0** (busca com guarda
 aninhada + matriz com `for` dentro de `for`). Suíte com
-**175 checks** verdes (168 até o PR #4 + 7 novos, Nim 2.4.4).
+**180 checks** verdes (168 até o PR #4 + 12 novos, Nim 2.4.4).
 
 ## Como rodar
 

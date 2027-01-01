@@ -901,4 +901,86 @@ check(zeroVoltas.len == 1 and
       not checkWithZ3(zeroVoltas[0], z3).proved,
       "if/else em for: caminho de zero voltas conferido e refuta")
 
+# regressao review PR #5: if/else coberto dentro de for dentro
+# de if nao cobre o ramo de fora; zero voltas cai no fim
+proc exemploZero(a: openArray[int], flag: int): int =
+  result = -1
+  if flag > 0:
+    for i in 0 ..< a.len:
+      if i > 0: return 1
+      else: return 2
+  else:
+    return 3
+check(exemploZero([], 1) == -1 and exemploZero([0], 1) == 2 and
+      exemploZero([], 0) == 3,
+      "oraculo runtime: zero voltas dentro de if devolve -1")
+let zeroDentroIf = obligations("""
+proc example(a: openArray[int], flag: int): int {.ensures: result >= 0.} =
+  result = -1
+  if flag > 0:
+    for i in 0 ..< a.len:
+      if i > 0:
+        return 1
+      else:
+        return 2
+  else:
+    return 3
+""")
+var zeroDentroIfProvadas = 0
+for ob in zeroDentroIf:
+  if checkWithZ3(ob, z3).proved: inc zeroDentroIfProvadas
+check(zeroDentroIf.len == 4 and zeroDentroIfProvadas == 3,
+      "zero voltas dentro de if: caminho do fim refuta no Z3")
+let naoVazioDentroIf = obligations("""
+proc example(a: openArray[int], flag: int): int {.requires: a.len > 0, ensures: result >= 0.} =
+  result = -1
+  if flag > 0:
+    for i in 0 ..< a.len:
+      if i > 0:
+        return 1
+      else:
+        return 2
+  else:
+    return 3
+""")
+var naoVazioProvadas = 0
+for ob in naoVazioDentroIf:
+  if checkWithZ3(ob, z3).proved: inc naoVazioProvadas
+check(naoVazioDentroIf.len == 4 and naoVazioProvadas == 4,
+      "nao-vazio dentro de if: zero voltas impossivel, 4/4 provadas")
+let zeroDentroElse = obligations("""
+proc example(a: openArray[int], flag: int): int {.ensures: result >= 0.} =
+  result = -1
+  if flag > 0:
+    return 3
+  else:
+    for i in 0 ..< a.len:
+      if i > 0:
+        return 1
+      else:
+        return 2
+""")
+var zeroElseProvadas = 0
+for ob in zeroDentroElse:
+  if checkWithZ3(ob, z3).proved: inc zeroElseProvadas
+check(zeroDentroElse.len == 4 and zeroElseProvadas == 3,
+      "zero voltas dentro de else: caminho do fim refuta no Z3")
+let naoVazioDentroElse = obligations("""
+proc example(a: openArray[int], flag: int): int {.requires: a.len > 0, ensures: result >= 0.} =
+  result = -1
+  if flag > 0:
+    return 3
+  else:
+    for i in 0 ..< a.len:
+      if i > 0:
+        return 1
+      else:
+        return 2
+""")
+var naoVazioElseProvadas = 0
+for ob in naoVazioDentroElse:
+  if checkWithZ3(ob, z3).proved: inc naoVazioElseProvadas
+check(naoVazioDentroElse.len == 4 and naoVazioElseProvadas == 4,
+      "nao-vazio dentro de else: zero voltas impossivel, 4/4 provadas")
+
 echo "OK total ", checks, " checks"
