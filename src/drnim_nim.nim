@@ -685,6 +685,15 @@ proc obligations*(src: string): seq[Obligation] =
         for f in freshFacts: facts.add f
 
     var loopCtx: seq[string] = @[]   # contexto do for corrente
+    var forIndent = -1
+    var afterForFacts: seq[string] = @[]
+    var afterForResult = ""
+    template closeFor() =
+      if forIndent >= 0:
+        facts = afterForFacts
+        resultExpr = afterForResult
+        loopCtx = @[]
+        forIndent = -1
     var ifCtx: seq[string] = @[]     # contexto do if corrente (1 nível)
     var ifIndent = -1
     var inBranchNow = false          # linha corrente está num ramo if/else
@@ -731,13 +740,32 @@ proc obligations*(src: string): seq[Obligation] =
     while bi < p.body.len:
       let (lineNo, indent, line) = p.body[bi]
       inc bi
+      if forIndent >= 0 and indent <= forIndent:
+        if ifIndent > forIndent: closeBranch()
+        closeFor()
       if line.startsWith("for "):
         # for i in 0 ..< a.len:   |   for i in 0 .. a.len-1:
+        # Um for pode executar zero ou varias voltas. Fatos de uma
+        # atribuicao no corpo nao valem na entrada de outra volta nem
+        # apos o loop; os limites do iterador so valem no bloco.
+        closeFor()
+        forIndent = indent
+        var modified: seq[string] = @[]
+        var scan = bi
+        while scan < p.body.len and p.body[scan].indent > indent:
+          let (t, _, okU) = updateOf(p.body[scan].text)
+          if okU and t notin modified: modified.add t
+          inc scan
+        for m in modified: facts.dropFactsAbout(m)
+        afterForFacts = facts
+        afterForResult = if modified.len == 0: resultExpr else: ""
+        resultExpr = afterForResult
         loopCtx = @[]
         let inIdx = line.find(" in ")
         if inIdx >= 0:
           let rest = line[inIdx+4 .. ^1].strip(chars = {':', ' '})
           let varName = line[4..<inIdx].strip()
+          facts.dropFactsAbout(varName)
           if "..<" in rest:
             let parts = rest.split("..<")
             loopCtx.add varName & " >= " & parts[0].strip()
@@ -872,6 +900,7 @@ proc obligations*(src: string): seq[Obligation] =
           branchCovered = false
       emitLine(lineNo, line, baseCtx & facts & loopCtx & ifCtx, true)
     closeBranch()
+    closeFor()
 
     # FATIA 2+3: ensures gera obrigação no retorno — uma por caminho
     # quando há if/else devolvendo/atribuindo valores diferentes
