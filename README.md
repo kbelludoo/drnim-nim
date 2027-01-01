@@ -1,10 +1,7 @@
 # drnim-nim — prova antes de rodar, em Nim puro
 
-Fatias 1-5 (2026-12-30 a 2026-12-31), no estilo do torchnim: fatias
-pequenas testadas.
-
-Instalação: `nimble install https://github.com/kbelludoo/drnim-nim`
-(requer o binário do Z3 no PATH, ou aponte com `--z3=caminho` / variável `DRNIM_Z3`).
+Fatias 1-7 (2026-12-30 a 2027-01-01), no estilo do torchnim: repo
+próprio, fatias pequenas testadas.
 
 ## A ideia em português claro
 
@@ -144,12 +141,63 @@ prova, rodadas intercaladas, totais iguais nos dois lados):
 compartilhada (mediana da razão pareada em duas execuções: 2,13x
 e 2,20x; melhor tempo 2,37 -> 1,05 ns/elem na segunda).
 
+## O que a fatia 6 adicionou (testado, 2027-01-01)
+
+Código fora do subset **não passa mais em silêncio**. Antes, um
+`case`, um float ou um overflow de vetor sem faixa escrita eram
+ignorados e a saída podia dizer "tudo provado" sem ter conferido
+aquilo. Agora a CLI lista cada parte não conferida como
+**NÃO CONFERIDO** (linha + motivo) e sai com código **3** quando
+sobra qualquer uma — sucesso inteiro (código 0) é obrigações
+provadas **e** lista de não-conferidos vazia. Refutado continua 1.
+
+Avisa, entre outros: construção fora do subset (`case`, `try`,
+`break`, `for x in a`, `if`/`while` aninhado, genérico, objeto),
+chamada sem contrato conhecido, conta com valor vindo de chamada
+(o overflow desse resultado ainda não é conferido), float e `/`,
+campo de objeto (`p.dano`), escrita em vetor/campo (`a[i] = x`),
+índice aninhado (`a[b[i]]`), código de topo fora de `proc`, tipo
+fora do subset e — o caso clássico — **overflow de `a[i] + b[i]`
+sem faixa do elemento escrita**: o índice prova, o overflow é
+avisado. É por isso que `examples/certo.nim` agora sai com código
+3 (4 provadas, 2 não conferidos) em vez de 0: ele nunca esteve
+provado inteiro, só parecia.
+
+Resultado medido: `examples/fatia6_fora_do_subset.nim` **2
+obrigações provadas, 10 não conferidos, exit 3**;
+`examples/fatia5_certo.nim` segue **8/8, 0 não conferidos, exit
+0**; os exemplos inteiros no subset têm lista vazia (conferido em
+teste, um por um). Suíte com **89 checks** verdes (67 das fatias
+1-5 + 22 novos, Nim 2.4.4), contagens de obrigações intactas.
+
+## O que a fatia 7 adicionou (testado, 2027-01-01)
+
+Primeira aplicação num **trecho real de projeto**: o `ravel` do
+torchnim (`src/torchnim/tensor.nim`), que transforma índice por
+dimensão em posição plana andando pelo tamanho de `shape` e lendo
+`idx[i]` — **sem conferir se `idx` tem o mesmo tamanho**. Como ele
+está hoje, o verificador refuta o acesso com contraexemplo
+(`idx` vazio, `shape` com 1 elemento) e avisa o overflow sem faixa
+como não conferido: se alguém chamar com `idx` mais curto, quebra
+em runtime. Com o contrato que falta (mesmo tamanho, até 6
+dimensões de 1..1000, índices 0..999, invariante com o teto do
+total após cada volta), o mesmo corpo prova **inteiro**: índice,
+multiplicação, soma e teto do resultado (`1000^6 - 1`).
+
+Resultado medido: `examples/fatia7_ravel_original.nim` **1/2
+provadas, `idx[i]` refutado, 2 não conferidos, exit 1**;
+`examples/fatia7_ravel_contrato.nim` **8/8 provadas, 0 não
+conferidos, exit 0**. Suíte com **96 checks** verdes (89 das
+fatias 1-6 + 7 novos, Nim 2.4.4). O torchnim **não foi alterado**
+nesta fatia; o conserto mínimo sugerido lá é um
+`doAssert idx.len == shape.len` na entrada do `ravel`.
+
 ## Como rodar
 
 ```sh
 export PATH="$HOME/.nimble/bin:$PATH"
 nim c -d:release -o:drnim_nim src/drnim_nim.nim
-./drnim_nim examples/certo.nim          # 4 provadas, exit 0
+./drnim_nim examples/certo.nim          # 4 provadas, 2 não conferidos, exit 3
 ./drnim_nim examples/errado.nim         # 3 refutadas, exit 1
 ./drnim_nim examples/ensures_certo.nim  # 3 provadas, exit 0
 ./drnim_nim examples/while_certo.nim    # 4 provadas, exit 0
@@ -159,6 +207,9 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia4_errado.nim  # 2 refutadas, exit 1
 ./drnim_nim examples/fatia5_certo.nim   # 8 provadas, exit 0
 ./drnim_nim examples/fatia5_errado.nim  # 2 refutadas, exit 1
+./drnim_nim examples/fatia6_fora_do_subset.nim  # 10 não conferidos, exit 3
+./drnim_nim examples/fatia7_ravel_original.nim  # idx[i] refutado, exit 1
+./drnim_nim examples/fatia7_ravel_contrato.nim  # 8 provadas, exit 0
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -167,7 +218,7 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-5)
+## Formato aceito (subset das fatias 1-7)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -191,9 +242,11 @@ o `z3` do PATH; troque com
 ## Limites honestos
 
 - **Não é um compilador Nim**: lê um subset simples por texto, sem tipos
-  de verdade, sem macros, sem genéricos, sem objetos. Código fora do
-  subset pode ser ignorado em silêncio — não confie sem olhar as
-  obrigações geradas.
+  de verdade, sem macros, sem genéricos, sem objetos. Desde a fatia 6,
+  código fora do subset é **avisado** como NÃO CONFERIDO (exit 3), não
+  ignorado em silêncio — mas a varredura de avisos também é por texto:
+  construção exótica que ela não reconheça pode escapar do aviso.
+  Confira a lista de não-conferidos antes de confiar no "provado".
 - Prova **índice, contrato de chamada, `ensures` (inclusive por
   caminho if/else), invariante de `while` (inclusive de acumulador),
   divisão por zero e overflow de `+ - *`/`-x`/`+=`/`-=`/`inc`/`dec`
@@ -202,7 +255,8 @@ o `z3` do PATH; troque com
   float. Overflow de vetor **sem faixa escrita** não gera obrigação
   (o valor do elemento é desconhecido demais pra provar qualquer
   coisa — escrever a faixa é o preço da prova), e operando vindo de
-  chamada também não. A faixa vale pro acesso exato escrito (`a[i]`
+  chamada também não; os dois casos são **avisados** como não
+  conferidos desde a fatia 6. A faixa vale pro acesso exato escrito (`a[i]`
   não cobre `a[j]`). Divisão é só `div`/`mod` de inteiro (o `/` de
   float fica fora).
 - `if/else` só um nível, sem aninhar e com no máximo um `elif` com
@@ -217,9 +271,6 @@ o `z3` do PATH; troque com
 
 ## Próximas fatias (na ordem)
 
-1. Avisar com honestidade código fora do subset, em vez de passar
-   em silêncio.
-2. Aplicar num trecho real de projeto (montadora/torchnim/fastjson)
-   sem quebrar o projeto.
-3. Overflow em valor vindo de chamada (usando o `ensures` de quem
-   foi chamado como faixa).
+1. Overflow em valor vindo de chamada (usando o `ensures` de quem
+   foi chamado como faixa) — hoje esse caso é avisado, não provado.
+2. Cartão no Guia de Referência Nim sobre prova = velocidade.

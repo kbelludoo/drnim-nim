@@ -28,6 +28,12 @@
 ## do invariante usa substituição composta (o `i` novo não reescreve
 ## o `peso[i]` já inserido) e `x.len <= high(int)` entra no contexto
 ## (len é int; é o que prova `inc i` com `i < x.len`).
+## Fatia 6: código fora do subset não passa mais em silêncio —
+## `uncheckedParts` lista o que NÃO foi conferido (construção fora
+## do subset, chamada desconhecida, overflow de vetor sem faixa
+## escrita, float, campo de objeto, aninhamento etc.) e a CLI sai
+## com código 3 quando sobra parte não conferida, mesmo com todas
+## as obrigações geradas provadas.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -926,6 +932,413 @@ proc obligations*(src: string): seq[Obligation] =
           context: ctx,
           goal: p.ensures)
 
+# ---------- fatia 6: o que NÃO foi conferido ----------
+# O verificador lê um subset por texto. Antes desta fatia, código
+# fora do subset era ignorado em silêncio: "8/8 provadas" podia
+# conviver com um `case`, um float ou um overflow de vetor sem
+# faixa que ninguém conferiu. `uncheckedParts` varre o arquivo e
+# lista, linha a linha, tudo que ficou fora da prova. A CLI imprime
+# como NÃO CONFERIDO e sai com código 3 se sobrar qualquer item —
+# prova completa é obrigações provadas E lista vazia.
+# A varredura é conservadora no sentido honesto: na dúvida, avisa.
+# Ela não gera obrigação nova nem muda as contagens das fatias 1-5.
+
+proc stripStringsComments(line: string): string =
+  ## apaga literais de string e comentário (não confundir "+" em texto)
+  result = line
+  var inStr = false
+  var i = 0
+  while i < result.len:
+    let c = result[i]
+    if inStr:
+      result[i] = ' '
+      if c == '\\' and i + 1 < result.len:
+        result[i + 1] = ' '; inc i
+      elif c == '"': inStr = false
+    elif c == '"':
+      inStr = true; result[i] = ' '
+    elif c == '#':
+      for j in i..<result.len: result[j] = ' '
+      break
+    inc i
+
+proc firstWord(s: string): string =
+  var i = 0
+  while i < s.len and (s[i].isAlphaNumeric or s[i] == '_'): inc i
+  s[0..<i]
+
+proc wordsIn(s: string): seq[string] =
+  var i = 0
+  while i < s.len:
+    if s[i].isAlphaAscii or s[i] == '_':
+      var j = i
+      while j < s.len and (s[j].isAlphaNumeric or s[j] == '_'): inc j
+      result.add s[i..<j]; i = j
+    else: inc i
+
+const UnsupportedStmts = ["case", "try", "except", "finally", "template",
+  "macro", "iterator", "method", "converter", "defer", "block", "when",
+  "asm", "raise", "yield", "break", "continue", "object", "enum",
+  "tuple", "concept", "static", "addr", "cast"]
+const UnsupportedWords = ["shl", "shr", "xor", "notin", "is", "of", "as",
+  "ref", "ptr", "nil", "new", "sizeof", "typeof", "high", "low", "addr",
+  "cast"]
+# tipos fora do subset (float/string/bool/...) são avisados na
+# declaração (parâmetro, retorno, let/var), não de novo aqui
+const AllowedTypes = ["int", "openArray[int]", "seq[int]"]
+
+proc uncheckedParts*(src: string): seq[string] =
+  ## lista do que o verificador não conferiu, "linha N: motivo".
+  ## Vazia = o arquivo inteiro está dentro do subset conferido.
+  let procs = parseProcs(src)
+  var known = initHashSet[string]()
+  for p in procs: known.incl p.name
+
+  type Block = tuple[indent: int, kind: string, elifs: int]
+  var stack: seq[Block] = @[]
+  var mode = "none"          # none | proc | other (bloco de topo)
+  var elemRanges: seq[tuple[access: string, depth: int]] = @[]
+  var prevBodyCode = ""
+  var procBodyLines = 0
+  var procSigLine = 0
+  var procName = ""
+
+  template warn(lineNo: int, motivo, trecho: string) =
+    var t = trecho.strip()
+    if t.len > 72: t = t[0..<72] & "..."
+    result.add "linha " & $lineNo & ": " & motivo &
+               (if t.len > 0: " — " & t else: "")
+
+  template scanExpr(lineNo: int, code, trecho: string,
+                    inSignature: bool) =
+    ## operadores, campos, float e chamadas fora do subset numa linha
+    if '/' in code:
+      warn(lineNo, "divisão com `/` (float) não é conferida; " &
+           "inteiro conferido é `div`/`mod`", trecho)
+    for op in ["*=", "/=", "%=", "^", "&", "|", "$", "@", "~", "%"]:
+      if op in code:
+        warn(lineNo, "operador `" & op & "` fora do subset, " &
+             "não conferido", trecho)
+        break
+    var i = 0
+    while i < code.len:
+      let c = code[i]
+      if c.isDigit and i + 2 < code.len and code[i + 1] == '.' and
+         code[i + 2].isDigit:
+        warn(lineNo, "número float fora do subset, não conferido",
+             trecho)
+        break
+      if c == '\'':
+        warn(lineNo, "literal de caractere fora do subset, " &
+             "não conferido", trecho)
+        break
+      if c == '.' and i + 1 < code.len and
+         (code[i + 1].isAlphaAscii or code[i + 1] == '_'):
+        var j = i + 1
+        while j < code.len and
+              (code[j].isAlphaNumeric or code[j] == '_'): inc j
+        let field = code[i + 1..<j]
+        # {.requires: ...} é pragma do subset, não campo
+        if field != "len" and not (i > 0 and code[i - 1] == '{'):
+          warn(lineNo, "acesso a campo/método `." & field &
+               "` fora do subset, não conferido", trecho)
+          break
+        i = j; continue
+      inc i
+    for w in wordsIn(code):
+      if w in UnsupportedWords and
+         not (inSignature and w in ["seq", "openArray"]):
+        warn(lineNo, "`" & w & "` fora do subset, não conferido",
+             trecho)
+        break
+    # chamadas: desconhecida não tem contrato nem ensures conferidos;
+    # conhecida dentro de conta tem o overflow do resultado fora da
+    # prova (fatia futura: usar o ensures como faixa)
+    var k = 0
+    var knownCall = false
+    while k < code.len:
+      if code[k].isAlphaAscii or code[k] == '_':
+        var j = k
+        while j < code.len and
+              (code[j].isAlphaNumeric or code[j] == '_'): inc j
+        let name = code[k..<j]
+        var m = j
+        while m < code.len and code[m] == ' ': inc m
+        if m < code.len and code[m] == '(' and
+           not (k > 0 and code[k - 1] == '.'):
+          if name in known:
+            knownCall = true
+          elif name notin ["echo", "requires", "ensures", "invariant",
+                           "assume", "if", "elif", "while", "for",
+                           "return", "not", "and", "or"]:
+            warn(lineNo, "chamada a `" & name & "` sem contrato " &
+                 "conhecido: retorno e efeitos não conferidos", trecho)
+        k = j
+      else: inc k
+    if knownCall and ('+' in code or '*' in code or ") -" in code):
+      warn(lineNo, "overflow de conta com valor vindo de chamada " &
+           "não é conferido (o ensures ainda não vira faixa)", trecho)
+    # índice aninhado a[b[i]]: o acesso interno não ganha obrigação
+    for (arr, idx) in findAccesses(code):
+      if '[' in idx:
+        warn(lineNo, "índice aninhado em " & arr & "[" & idx &
+             "]: o acesso interno não é conferido", trecho)
+        break
+
+  template scanVectorOverflow(lineNo: int, code, trecho: string) =
+    ## a[i] + b[i] sem faixa escrita do elemento não gera obrigação
+    ## de overflow (fatia 4): avisar em vez de passar em silêncio.
+    ## Só quando o acesso é operando de + - * (não em a[i + 1], onde
+    ## a conta é do índice e essa sim gera obrigação).
+    var i = 0
+    while i < code.len:
+      if code[i].isAlphaAscii or code[i] == '_':
+        var j = i
+        while j < code.len and
+              (code[j].isAlphaNumeric or code[j] == '_'): inc j
+        let name = code[i..<j]
+        if j < code.len and code[j] == '[' and
+           name notin ["openArray", "seq", "array"]:
+          var depth = 0; var k = j; var closeIdx = -1
+          while k < code.len:
+            if code[k] == '[': inc depth
+            elif code[k] == ']':
+              dec depth
+              if depth == 0: closeIdx = k; break
+            inc k
+          if closeIdx > j:
+            let access = name & "[" &
+                         code[j + 1..<closeIdx].strip() & "]"
+            var before = i - 1
+            while before >= 0 and code[before] in " (": dec before
+            var after = closeIdx + 1
+            while after < code.len and code[after] in " )": inc after
+            let operand =
+              (before >= 0 and code[before] in "+-*") or
+              (after < code.len and code[after] in "+-*")
+            var ranged = false
+            for (acc, _) in elemRanges:
+              if acc == access: ranged = true
+            if operand and not ranged:
+              warn(lineNo, "overflow de " & access & " não " &
+                   "conferido (sem faixa do elemento no " &
+                   "requires/assume)", trecho)
+            i = closeIdx + 1
+            continue
+        i = j
+      else: inc i
+
+  let lines = src.splitLines()
+  for idx, raw in lines:
+    let lineNo = idx + 1
+    let code = stripStringsComments(raw)
+    let line = code.strip()
+    let trecho = raw.strip()  # trecho do aviso mostra a linha real
+    if line.len == 0: continue
+    let indent = raw.len - raw.strip(leading = true,
+                                     trailing = false).len
+    if indent == 0:
+      # fecha o proc anterior: corpo vazio não conferiu nada
+      if mode == "proc" and procBodyLines == 0:
+        warn(procSigLine, "proc `" & procName & "` sem corpo " &
+             "analisado", "")
+      stack = @[]; elemRanges = @[]; prevBodyCode = ""
+      if line.startsWith("proc ") or line.startsWith("func "):
+        mode = "proc"; procBodyLines = 0; procSigLine = lineNo
+        procName = firstWord(line.splitWhitespace()[1])
+        if not line.endsWith("="):
+          warn(lineNo, "assinatura em várias linhas ou sem corpo " &
+               "na mesma linha: contrato pode não ser lido", trecho)
+        # genérico proc nome[T](...)
+        let afterName = line.find(procName) + procName.len
+        if afterName < line.len and line[afterName] == '[':
+          warn(lineNo, "proc genérico fora do subset, não conferido",
+               trecho)
+        for pragma in ["inline", "noinline", "raises", "tags",
+                       "discardable", "exportc", "importc", "cdecl",
+                       "gcsafe", "sideEffect", "noreturn",
+                       "deprecated", "used"]:
+          if pragma in wordsIn(line):
+            warn(lineNo, "pragma `" & pragma & "` ignorado pelo " &
+                 "verificador", trecho)
+            break
+        # tipos dos parâmetros e do retorno
+        let openIdx = line.find('(')
+        if openIdx >= 0:
+          var depth = 0; var closeIdx = -1
+          for j in openIdx..<line.len:
+            if line[j] == '(': inc depth
+            elif line[j] == ')':
+              dec depth
+              if depth == 0: closeIdx = j; break
+          if closeIdx > openIdx:
+            let inside = line[openIdx + 1..<closeIdx]
+            if '=' in inside:
+              warn(lineNo, "valor padrão de parâmetro não é " &
+                   "conferido", trecho)
+            for group in inside.split(';'):
+              let colon = group.find(':')
+              if colon >= 0:
+                var typ = group[colon + 1..^1].strip()
+                let eq = typ.find('=')
+                if eq >= 0: typ = typ[0..<eq].strip()
+                if typ notin AllowedTypes and
+                   not (typ.startsWith("array[") and
+                        typ.endsWith(", int]")):
+                  warn(lineNo, "tipo de parâmetro `" & typ &
+                       "` fora do subset, não conferido", trecho)
+            var rest = line[closeIdx + 1..^1].strip()
+            if rest.startsWith(":"):
+              var ret = rest[1..^1].strip()
+              for stop in ["{.", "="]:
+                let sIdx = ret.find(stop)
+                if sIdx >= 0: ret = ret[0..<sIdx].strip()
+              if ret.len > 0 and ret != "int":
+                warn(lineNo, "tipo de retorno `" & ret &
+                     "` fora do subset, não conferido", trecho)
+        scanExpr(lineNo, code, trecho, true)
+        for (arr, ix) in findAccesses(
+            extractPragma(line, "requires")):
+          elemRanges.add (arr & "[" & ix & "]", 0)
+      elif line.startsWith("import ") or line.startsWith("from "):
+        mode = "other"  # import sozinho não executa; chamada avisa
+      else:
+        mode = "other"
+        warn(lineNo, "código de topo fora de proc não é conferido",
+             line)
+      continue
+    if mode != "proc":
+      continue  # dentro de bloco de topo já avisado na 1ª linha
+    inc procBodyLines
+    let fw = firstWord(line)
+    let isElseElif = fw in ["elif", "else"]
+    if not isElseElif:
+      while stack.len > 0 and stack[^1].indent >= indent:
+        discard stack.pop()
+    elemRanges = elemRanges.filterIt(it.depth <= stack.len)
+    # linha de continuação de expressão em várias linhas
+    if prevBodyCode.len > 0:
+      let prev = prevBodyCode.strip()
+      var parens = 0
+      for c in prev:
+        if c == '(': inc parens
+        elif c == ')': dec parens
+      if parens > 0 or prev.endsWith(",") or prev.endsWith("+") or
+         prev.endsWith("*") or prev.endsWith(" and") or
+         prev.endsWith(" or"):
+        warn(lineNo, "expressão em várias linhas: a continuação " &
+             "não é conferida como parte da conta", trecho)
+    prevBodyCode = code
+
+    if fw in UnsupportedStmts:
+      warn(lineNo, "`" & fw & "` fora do subset, não conferido", trecho)
+      if line.endsWith(":") or fw == "case":
+        stack.add (indent, fw, 0)
+      scanExpr(lineNo, code, trecho, false)
+      continue
+    if line.startsWith("{."):
+      if line.startsWith("{.assume:"):
+        for (arr, ix) in findAccesses(extractPragma(line, "assume")):
+          elemRanges.add (arr & "[" & ix & "]", stack.len)
+      elif line.startsWith("{.invariant:"):
+        for (arr, ix) in findAccesses(
+            extractPragma(line, "invariant")):
+          elemRanges.add (arr & "[" & ix & "]", stack.len)
+      else:
+        warn(lineNo, "pragma fora do subset, ignorado", trecho)
+      scanExpr(lineNo, code, trecho, false)
+      continue
+    if fw == "for":
+      var nested = false
+      for b in stack:
+        if b.kind == "while": nested = true
+      if nested:
+        warn(lineNo, "`for` dentro de `while` não é conferido " &
+             "com o contexto do loop de fora", trecho)
+      let inIdx = line.find(" in ")
+      var okFor = false
+      if inIdx >= 0:
+        let varPart = line[4..<inIdx].strip()
+        let rest = line[inIdx + 4..^1]
+        okFor = ',' notin varPart and ("..<" in rest or ".." in rest)
+      if not okFor:
+        warn(lineNo, "`for` fora do formato conferido " &
+             "(`for i in A ..< B:`): índice do loop não é " &
+             "garantido", trecho)
+      stack.add (indent, "for", 0)
+    elif fw == "while":
+      var nested = false
+      for b in stack:
+        if b.kind in ["while", "if", "for"]: nested = true
+      if nested:
+        warn(lineNo, "`while` aninhado não é conferido com o " &
+             "contexto do bloco de fora", trecho)
+      if "invariant:" in line:
+        for (arr, ix) in findAccesses(
+            extractPragma(line, "invariant")):
+          elemRanges.add (arr & "[" & ix & "]", stack.len + 1)
+      stack.add (indent, "while", 0)
+      for (arr, ix) in findAccesses(line):
+        elemRanges.add (arr & "[" & ix & "]", stack.len)
+    elif fw == "if":
+      var nested = false
+      for b in stack:
+        if b.kind in ["while", "if"]: nested = true
+      if nested:
+        warn(lineNo, "`if` aninhado não é conferido com o " &
+             "contexto do bloco de fora", trecho)
+      stack.add (indent, "if", 0)
+      for (arr, ix) in findAccesses(line):
+        elemRanges.add (arr & "[" & ix & "]", stack.len)
+    elif fw == "elif":
+      if stack.len > 0 and stack[^1].kind == "if":
+        stack[^1].elifs += 1
+        if stack[^1].elifs > 1:
+          warn(lineNo, "segundo `elif` em diante não é conferido " &
+               "por caminho", trecho)
+      else:
+        warn(lineNo, "`elif` sem `if` correspondente no subset",
+             line)
+    elif fw == "else":
+      if stack.len == 0 or stack[^1].kind != "if":
+        warn(lineNo, "`else` sem `if` correspondente no subset " &
+             "(ex.: else de case/try)", trecho)
+    # atribuições fora do formato simples
+    if fw in ["let", "var", "const"]:
+      let rest = line[fw.len..^1].strip()
+      if rest.startsWith("(") or
+         (',' in rest.split('=')[0] and ':' notin rest.split('=')[0]):
+        warn(lineNo, "declaração múltipla/desestruturação fora " &
+             "do subset, não conferida", trecho)
+      let colon = rest.find(':')
+      let eq = rest.find('=')
+      if colon >= 0 and (eq < 0 or colon < eq):
+        var typ = rest[colon + 1..^1].strip()
+        let eq2 = typ.find('=')
+        if eq2 >= 0: typ = typ[0..<eq2].strip()
+        if typ notin AllowedTypes and typ.len > 0:
+          warn(lineNo, "tipo declarado `" & typ & "` fora do " &
+               "subset, não conferido", trecho)
+    else:
+      # escrita em vetor/campo: a[i] = x, x.campo = 1, a[i] += 1
+      let name = firstWord(line)
+      if name.len > 0 and name.len < line.len and
+         line[name.len] in "[." and
+         ('=' in line) and "==" notin line:
+        warn(lineNo, "escrita em vetor/campo não é conferida " &
+             "(o verificador não modela a memória)", trecho)
+      if fw in ["inc", "dec"]:
+        let rest = line[fw.len..^1].strip()
+        if not rest.split({',', ' '})[0].allCharsInSet(
+            Letters + Digits + {'_'}):
+          warn(lineNo, "`" & fw & "` em alvo que não é variável " &
+               "simples não é conferido", trecho)
+    scanExpr(lineNo, code, trecho, false)
+    scanVectorOverflow(lineNo, code, trecho)
+  if mode == "proc" and procBodyLines == 0:
+    warn(procSigLine, "proc `" & procName & "` sem corpo analisado",
+         "")
+
 # ---------- Z3 ----------
 
 proc checkWithZ3*(ob: Obligation, z3Path: string):
@@ -982,7 +1395,9 @@ when isMainModule:
   if file.len == 0:
     echo "uso: drnim_nim [--z3=caminho] arquivo.nim"
     quit(2)
-  let obs = obligations(readFile(file))
+  let src = readFile(file)
+  let obs = obligations(src)
+  let unchecked = uncheckedParts(src)
   var proved = 0; var refuted = 0
   for ob in obs:
     let (ok, cex) = checkWithZ3(ob, z3Path)
@@ -993,6 +1408,10 @@ when isMainModule:
       inc refuted
       echo "REFUTADO  ", ob.desc
       if cex.len > 0: echo "          contraexemplo: ", cex
+  for u in unchecked:
+    echo "NÃO CONFERIDO ", u
   echo "total: ", obs.len, " obrigações, ", proved, " provadas, ",
-       refuted, " refutadas"
-  quit(if refuted > 0: 1 else: 0)
+       refuted, " refutadas, ", unchecked.len, " não conferidos"
+  # 0 = provado inteiro; 1 = refutado; 3 = obrigações ok mas sobrou
+  # parte fora do subset sem conferir (fatia 6: nunca sucesso mudo)
+  quit(if refuted > 0: 1 elif unchecked.len > 0: 3 else: 0)

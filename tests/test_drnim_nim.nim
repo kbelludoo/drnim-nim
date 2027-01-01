@@ -1,4 +1,4 @@
-## Testes das fatias 1-5 do drnim-nim.
+## Testes das fatias 1-7 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -368,6 +368,131 @@ check(incSemLimite.len == 1 and
       not checkWithZ3(incSemLimite[0], z3).proved,
       "sem limite, overflow de inc j nao prova")
 
+# 9) Fatia 6: fora do subset avisa, não passa em silêncio.
+# Exemplos inteiros no subset: lista vazia. certo/errado têm
+# a[i] + b[i] sem faixa do elemento: índice provado, overflow
+# avisado como não conferido (2 acessos).
+for f in ["examples/ensures_certo.nim", "examples/fatia3_certo.nim",
+          "examples/fatia3_errado.nim", "examples/fatia4_certo.nim",
+          "examples/fatia5_certo.nim", "examples/fatia5_errado.nim",
+          "examples/while_certo.nim"]:
+  check(uncheckedParts(readFile(f)).len == 0,
+        "sem nao-conferido em " & f)
+let certoU = uncheckedParts(readFile("examples/certo.nim"))
+check(certoU.len == 2 and certoU.join(" ").contains("overflow de a[i]") and
+      certoU.join(" ").contains("overflow de b[i]"),
+      "certo: overflow de vetor sem faixa avisado (2)")
+check(uncheckedParts(readFile("examples/fatia4_errado.nim")).len == 2,
+      "fatia4 errado: somaSemFaixa avisada (2), com faixa nao")
+
+let f6 = uncheckedParts(readFile("examples/fatia6_fora_do_subset.nim"))
+let f6j = f6.join(" | ")
+check(f6.len == 10, "fatia6 exemplo gera 10 nao-conferidos")
+check("overflow de a[i]" in f6j and "`case`" in f6j and
+      "tipo de parâmetro `float`" in f6j and
+      "divisão com `/`" in f6j and "código de topo" in f6j,
+      "fatia6: overflow sem faixa, case, float, /, topo avisados")
+
+# construções fora do subset, uma por vez
+proc warnsAbout(src, needle: string): bool =
+  uncheckedParts(src).join(" | ").contains(needle)
+
+check(warnsAbout("""
+proc usa(a: openArray[int]): int =
+  result = a[0] + desconhecida(a)
+""", "sem contrato conhecido"),
+      "chamada desconhecida avisada")
+check(warnsAbout("""
+proc g(): int {.ensures: result > 0.} =
+  result = 1
+proc usa(): int =
+  result = g() + 1
+""", "valor vindo de chamada"),
+      "overflow com valor de chamada avisado")
+check(warnsAbout("""
+type Ponto = object
+  x: int
+""", "código de topo"),
+      "type/object de topo avisado")
+check(warnsAbout("""
+proc usa(a: openArray[int]) =
+  for x in a:
+    echo x
+""", "fora do formato conferido"),
+      "for x in a avisado")
+check(warnsAbout("""
+proc usa(n: int): int =
+  if n > 0:
+    if n > 1:
+      result = 2
+    else:
+      result = 1
+  else:
+    result = 0
+""", "aninhado"),
+      "if aninhado avisado")
+check(warnsAbout("""
+proc usa(a: openArray[int]) =
+  a[0] = 1
+""", "escrita em vetor/campo"),
+      "escrita a[0] = avisada")
+check(warnsAbout("""
+proc usa(p: int): int =
+  result = p.dano + 1
+""", "campo/método `.dano`"),
+      "campo de objeto avisado")
+check(warnsAbout("""
+proc usa(n: int): int =
+  while n > 0:
+    break
+  result = n
+""", "`break`"),
+      "break avisado")
+check(warnsAbout("""
+proc generico[T](x: T): T =
+  result = x
+""", "genérico"),
+      "proc generico avisado")
+check(warnsAbout("""
+proc usa(a: openArray[int]): int =
+  result = a[a[0]]
+""", "índice aninhado"),
+      "indice aninhado avisado")
+check(not warnsAbout("""
+proc usa(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 10.} =
+  for i in 0 ..< a.len:
+    echo a[i + 1]
+""", "overflow de a["),
+      "a[i + 1] nao avisa overflow do elemento (conta e do indice)")
+
+# 10) Fatia 7: trecho real do torchnim (ravel em tensor.nim).
+# Como esta hoje, sem contrato, idx[i] refuta (idx pode ser
+# mais curto que shape); com o contrato de mesmo tamanho e
+# faixas de dimensao/indice, prova inteiro sem nao-conferido.
+let ravelOrig = obligations(readFile("examples/fatia7_ravel_original.nim"))
+check(ravelOrig.len == 2, "fatia7 ravel original gera 2 obrigacoes")
+var ravelOrigProvadas = 0
+var ravelIdxRefutou = false
+for ob in ravelOrig:
+  let (ok, cex) = checkWithZ3(ob, z3)
+  if ok: inc ravelOrigProvadas
+  if not ok and "idx[i]" in ob.desc and cex.len > 0:
+    ravelIdxRefutou = true
+check(ravelOrigProvadas == 1, "fatia7 ravel original: 1/2 provadas")
+check(ravelIdxRefutou,
+      "ravel sem contrato: idx[i] refutado com contraexemplo")
+check(uncheckedParts(readFile("examples/fatia7_ravel_original.nim")).len == 2,
+      "ravel original: overflow sem faixa avisado (2)")
+
+let ravelContrato = obligations(
+  readFile("examples/fatia7_ravel_contrato.nim"))
+check(ravelContrato.len == 8, "fatia7 ravel com contrato gera 8 obrigacoes")
+var ravelContratoProvadas = 0
+for ob in ravelContrato:
+  if checkWithZ3(ob, z3).proved: inc ravelContratoProvadas
+check(ravelContratoProvadas == 8, "fatia7 ravel com contrato: 8/8 provadas")
+check(uncheckedParts(readFile("examples/fatia7_ravel_contrato.nim")).len == 0,
+      "ravel com contrato: sem nao-conferido")
 
 # Regressões de escopo do for: o solver deve refutar programas que
 # têm uma divisão por zero alcançável, inclusive se o loop for vazio.
