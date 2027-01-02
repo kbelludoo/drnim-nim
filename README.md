@@ -492,6 +492,22 @@ revisão das fatias 10–13 + 98 novos, Nim 2.4.4, Z3 4.13.4
 local), incluindo oráculos runtime de busca/soma/zero
 voltas. Sem release.
 
+## Revisão independente da fatia 14 (2027-01-02)
+
+A revisão reproduziu os 530 checks e encontrou um falso sucesso em `while`
+aninhado: assumir a condição negada após `break` interno criava um contexto
+impossível, ocultando a violação do invariante externo. O contraexemplo foi
+confirmado com execução Nim real. A versão revisada só usa a condição
+negada na saída normal quando o corpo não pode conter `break`; na dúvida,
+conserva apenas o invariante já conferido. O `while` interno sem `break`
+continua provando a saída normal; os casos válido e inválido com `break`
+foram testados separadamente.
+
+**561 checks** passaram em debug e release (530 originais + 31 novos,
+Nim 2.4.4, Z3 4.13.3), incluindo oráculos runtime. A revisão também
+repetiu os contraexemplos das fatias 10–13. Isto não prova término nem a
+segurança de construções não conferidas; preserva as limitações do subset.
+
 ## Como rodar
 
 ```sh
