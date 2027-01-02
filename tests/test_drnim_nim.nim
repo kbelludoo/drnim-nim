@@ -2847,4 +2847,19 @@ check(uncheckedDiagnostics(
         readFile("examples/fatia15b_local_literal.nim")).len == 0,
       "diagnostico: exemplo provado inteiro sem aviso novo")
 
+# Diagnostic classification must not infer causes from the excerpt.
+let diagSnippet = """
+proc f(): int =
+  var floatCount = @[1, 2]
+  result = floatCount.len
+"""
+let snippetItems = uncheckedDiagnostics(diagSnippet)
+check(snippetItems.len == 1 and snippetItems[0].code == "operador-fora-do-subset",
+      "float in identifier excerpt does not become float diagnostic")
+check(snippetItems[0].unchecked == uncheckedParts(diagSnippet)[0],
+      "diagnostic correction preserves original warning")
+check("float-fora-do-subset" in diagCodes("""
+proc f(): int =
+  discard 1.5
+"""), "actual float literal still receives float diagnostic")
 echo "OK total ", checks, " checks"
