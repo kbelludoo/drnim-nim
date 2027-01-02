@@ -775,12 +775,35 @@ proc litUseAllowed(line, name: string): bool =
     return false  # nome pelado: alias/escape/chamada/mutação
   true
 
+proc literalBuiltinScopeSafe(src: string): bool =
+  # Literal length and values depend on system.seq, system.int and
+  # the built-in construction, indexing, length and iteration operators.
+  # Without Nim name resolution, refuse imported definitions, other
+  # top-level declarations and potentially overlapping declarations.
+  if not pairsBuiltinScopeSafe(src): return false
+  const names = ["len", "items", "pairs", "mpairs", "seq", "int"]
+  for raw in src.splitLines():
+    let code = stripStringsComments(raw).strip()
+    if code.len == 0: continue
+    let words = code.splitWhitespace()
+    if words[0] in ["proc", "func"]:
+      if words.len < 2: return false
+      let name = firstWord(words[1])
+      if name.len == 0 or pairsName(name) in names: return false
+    elif raw[0] notin {' ', '\t'}:
+      return false
+    elif words[0] in ["type", "let", "var", "const"] and words.len > 1:
+      let name = firstWord(words[1])
+      if pairsName(name) in names: return false
+  true
+
 proc literalLocals(p: ProcInfo, knownProcs: HashSet[string]):
     seq[LitLocal] =
   ## locais elegíveis do proc, analisando o corpo inteiro antes
   ## de qualquer prova: uma única declaração, sem sombra, e
   ## todo uso posterior modelado.
   if p.body.len == 0: return
+  if p.params.anyIt(pairsName(it) in ["len", "items", "pairs", "mpairs", "seq", "int"]): return
   let minIndent = p.body.mapIt(it.indent).min()
   # nomes ligados em qualquer ponto (declaração ou variável de
   # for): repetir o nome em outro lugar é sombreamento ambíguo
@@ -1433,12 +1456,13 @@ proc obligations*(src: string): seq[Obligation] =
   for p in procs: byName[p.name] = p
 
   let builtinPairsSafe = pairsBuiltinScopeSafe(src)
+  let builtinLiteralSafe = literalBuiltinScopeSafe(src)
   var knownProcs = initHashSet[string]()
   for name in byName.keys: knownProcs.incl name
   for p in procs.mitems:
     # fatia 15b: elegibilidade analisada no corpo original,
     # antes de renomear sombras do for
-    let lits = literalLocals(p, knownProcs)
+    let lits = if builtinLiteralSafe: literalLocals(p, knownProcs) else: @[]
     var litByName = initTable[string, LitLocal]()
     for lit in lits: litByName[lit.name] = lit
     scopeForNames(p, builtinPairsSafe, lits.mapIt(it.name))
@@ -2600,6 +2624,7 @@ proc uncheckedParts*(src: string): seq[string] =
   ## Vazia = o arquivo inteiro está dentro do subset conferido.
   let procs = parseProcs(src)
   let builtinPairsSafe = pairsBuiltinScopeSafe(src)
+  let builtinLiteralSafe = literalBuiltinScopeSafe(src)
   var known = initHashSet[string]()
   var byName = initTable[string, ProcInfo]()
   for p in procs:
@@ -2609,7 +2634,7 @@ proc uncheckedParts*(src: string): seq[string] =
   # proc sobrecarregado com mesmo nome não entra)
   var litsByProc = initTable[string, seq[LitLocal]]()
   for p in procs:
-    if procs.countIt(it.name == p.name) == 1:
+    if builtinLiteralSafe and procs.countIt(it.name == p.name) == 1:
       litsByProc[p.name] = literalLocals(p, known)
   var litActive = initTable[string, LitLocal]()
 
