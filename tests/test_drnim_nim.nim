@@ -2288,4 +2288,89 @@ check(runtimePairsBusca([3, 0, 5]) == 1 and
 check(runtimePairsContinue([1, 0, 2, 0, 3]) == 6,
       "oraculo runtime: pairs continue pulando zero")
 
+# Independent conservative pairs-scope regressions: nonzero ordinal arrays
+# produce nonzero/negative indexes; imported overload may yield anything.
+for typ in ["array[1..3, int]", "array[-1..1, int]", "array[3, int]", "var seq[int]"]:
+  let src = "proc f(a: " & typ & ", b: openArray[int]) {.requires: b.len >= a.len.} =\n" &
+            "  for (i, v) in pairs(a):\n    discard b[i]\n"
+  check(uncheckedParts(src).len > 0, "pairs refuses unsupported parameter " & typ)
+  let obs = obligations(src)
+  check(obs.len == 1 and not checkWithZ3(obs[0], z3).proved,
+        "pairs does not invent index bounds for " & typ)
+let overloadedPairs = """
+import custom_iterator
+proc f(a: openArray[int]) =
+  for (i, v) in pairs(a):
+    discard a[i]
+"""
+check(uncheckedParts(overloadedPairs).len > 0, "imported pairs not resolved by textual checker")
+let importedObs = obligations(overloadedPairs)
+check(importedObs.len == 1 and not checkWithZ3(importedObs[0], z3).proved,
+      "no assumed index for imported pairs")
+let declaredPairs = """
+iterator pairs(a: openArray[int]): tuple[key,value:int] =
+  yield (-1, 3)
+proc f(a: openArray[int]) =
+  for (i, v) in pairs(a):
+    discard a[i]
+"""
+check(uncheckedParts(declaredPairs).len > 0, "declared pairs not resolved by textual checker")
+let declaredObs = obligations(declaredPairs)
+check(declaredObs.len == 1 and not checkWithZ3(declaredObs[0], z3).proved,
+      "no assumed index for declared pairs")
+let shadowPairsArray = """
+proc f(a, b: openArray[int]) =
+  for (i, a) in pairs(b):
+    for (j, v) in pairs(a):
+      discard b[j]
+"""
+check(uncheckedParts(shadowPairsArray).len > 0, "loop variable shadows pairs parameter")
+# Invalid nested use above is lexical coverage only; not a runtime oracle.
+checkFor("""
+proc f(a, b: seq[int]) {.requires: b.len >= a.len.} =
+  for (i, v) in pairs(a):
+    discard b[i]
+""", [true], "builtin pairs immutable seq still proves index")
+proc nativePairsNonzero(a: array[1..3, int], b: openArray[int]) =
+  for (i, v) in pairs(a):
+    discard b[i]
+proc nativePairsNegative(a: array[-1..1, int], b: openArray[int]) =
+  for (i, v) in pairs(a):
+    discard b[i]
+var nonzero: array[1..3, int]
+var negative: array[-1..1, int]
+var caughtNonzero, caughtNegative: bool
+try: nativePairsNonzero(nonzero, [0,1,2])
+except IndexDefect: caughtNonzero = true
+try: nativePairsNegative(negative, [0,1,2])
+except IndexDefect: caughtNegative = true
+check(caughtNonzero and caughtNegative, "runtime: ordinal arrays can index a zero-based vector unsafely")
+
+# Pre-existing implicit two-binding enumeration invokes pairs too.
+for typ in ["array[1..3, int]", "array[-1..1, int]", "array[3, int]", "var seq[int]"]:
+  let src = "proc f(a: " & typ & ", b: openArray[int]) {.requires: b.len >= a.len.} =\n" &
+            "  for i, v in a:\n    discard b[i]\n"
+  check(uncheckedParts(src).len > 0, "implicit pairs refuses unsupported parameter " & typ)
+  let obs = obligations(src)
+  check(obs.len == 1 and not checkWithZ3(obs[0], z3).proved,
+        "implicit pairs does not invent index bounds for " & typ)
+let implicitOverloaded = overloadedPairs.replace("for (i, v) in pairs(a):",
+                                                 "for i, v in a:")
+check(uncheckedParts(implicitOverloaded).len > 0, "implicit pairs refuses imported overload")
+let implicitObs = obligations(implicitOverloaded)
+check(implicitObs.len == 1 and not checkWithZ3(implicitObs[0], z3).proved,
+      "implicit pairs no assumed index for imported overload")
+checkFor("""
+proc f(a, b: seq[int]) {.requires: b.len >= a.len.} =
+  for i, v in a:
+    discard b[i]
+""", [true], "builtin implicit pairs immutable seq still proves index")
+proc runtimeImplicitNonzero(a: array[1..3, int], b: openArray[int]) =
+  for i, v in a:
+    discard b[i]
+var implicitCaught = false
+try: runtimeImplicitNonzero(nonzero, [0,1,2])
+except IndexDefect: implicitCaught = true
+check(implicitCaught, "runtime: implicit pairs ordinal array is not zero-based")
+
 echo "OK total ", checks, " checks"
