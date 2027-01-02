@@ -603,6 +603,52 @@ vetor). Suíte com **725 checks** verdes em debug e release
 (653 preservados + 72 novos, Nim 2.4.4, Z3 4.13.4 local
 declarado). Sem release.
 
+## O que a fatia 16 adicionou (diagnóstico opt-in, 2027-01-02)
+
+Só documentação/saída de diagnóstico estável, **sem alterar
+semântica**: API `uncheckedParts`, textos e exit codes da saída
+padrão, número/identidade das obrigações e resultados Z3 são os
+mesmos da base. O modo novo é opt-in:
+
+```sh
+./drnim_nim --diagnostico examples/fatia7_ravel_original.nim
+```
+
+Ele imprime a saída padrão intacta e, depois dela, uma seção
+`diagnóstico (opt-in):` com agrupamento por código de motivo e
+um item por aviso já existente (`[codigo] linha N: motivo |
+explicação`). Na API: `uncheckedDiagnostics(src)` devolve
+`code`/`explanation`/`unchecked` (texto original intacto) e
+`diagnosticGroups(src)` agrupa por código. Sem a flag, nada muda:
+a paridade da saída padrão nos 27 exemplos foi conferida byte a
+byte contra a base.
+
+Códigos estáveis: `origem-ambigua` (gate de literal disparou por
+import/declaração de topo/nome que pode sombrear tipo ou
+operador), `origem-uso-ambiguo` (causa exata não distinguida —
+nunca inventada), `tipo-fora-do-subset`,
+`mutacao-nao-modelada`, `chamada-sem-contrato`,
+`chamada-sem-ensures-utilizavel`, `argumento-nao-conferido`,
+`sem-faixa-de-elemento`, `float-fora-do-subset`,
+`operador-fora-do-subset`, `campo-fora-do-subset`,
+`indice-aninhado`, `codigo-de-topo`, `generico-fora-do-subset`,
+`pragma-ignorado`, `valor-padrao-nao-conferido`,
+`assinatura-nao-modelada`, `rotulo-nao-modelado`,
+`fluxo-nao-modelado`, `invariante-fora-de-posicao`,
+`formato-de-for-nao-modelado`, `desestruturacao-nao-modelada`,
+`expressao-multilinha`, `elif-nao-conferido`, `alvo-nao-simples`,
+`proc-sem-corpo`, `construcao-fora-do-subset`.
+
+Motivo específico só quando o aviso/gate realmente sabe a
+causa. O diagnóstico **não recomenda remover imports nem alterar
+código só para obter prova**, não transforma limitação geral em
+aviso novo de cada arquivo e não gera obrigação, fato ou prova
+nova. Nos trechos reais já usados (só leitura): `ravel` original
+agrupa 2× `sem-faixa-de-elemento`; `fjLiteral` e células da
+montadora originais não têm não-conferidos (refutam por
+obrigação), então a seção opt-in sai vazia — o diagnóstico não
+inventa motivo onde não há aviso.
+
 ## Como rodar
 
 ```sh
@@ -744,3 +790,5 @@ o `z3` do PATH; troque com
    (`for (lo, hi) in faixas:`) também segue avisada.
 
 A revisão da fatia 15b só modela o literal quando a origem dos tipos e dos operadores de comprimento, construção, indexação e iteração não é ambígua no subconjunto textual. Módulos com imports, outras declarações de topo ou nomes potencialmente sobrecarregados ficam explicitamente NÃO CONFERIDO para o literal. Exemplo reproduzido em Nim 2.4.4: uma sobrecarga de len(seq[int]) pode retornar 7 para um literal de três elementos; o verificador não deve assumir 3 nesse caso. A limitação é conservadora; o verificador não faz resolução semântica de nomes do compilador.
+
+A revisão dos diagnósticos classifica apenas o motivo original, não o trecho de código mostrado junto ao aviso. Por exemplo, um identificador floatCount não é por si só um uso de ponto flutuante. No CLI opt-in, a classificação e o agrupamento reutilizam a mesma lista de avisos, sem nova varredura do verificador.
