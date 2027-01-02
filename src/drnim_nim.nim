@@ -121,6 +121,14 @@
 ## expressão, mpairs, items com tupla, tupla de 3 ou
 ## desestruturação aninhada seguem avisados: semântica não
 ## coberta não vira prova.
+## Fatia 15 (2ª parte, estreita): só `let` local `seq[int]`
+## inicializado por literal inteiro (vazio só com tipo
+## explícito), origem única, sem alias/escape/escrita/
+## chamada/sombreamento ambíguos, entra na prova com
+## comprimento e faixa de valores do literal e zero voltas
+## separado. `var`, array, newSeq, cópia de parâmetro,
+## openArray local, mutação, alias, chamada envolvendo o
+## local e origem incerta seguem NÃO CONFERIDO.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -518,6 +526,25 @@ proc rangeOpAtTopLevel(rest: string): int =
     inc i
   -1
 
+proc stripStringsComments(line: string): string =
+  ## apaga literais de string e comentário (não confundir "+" em texto)
+  result = line
+  var inStr = false
+  var i = 0
+  while i < result.len:
+    let c = result[i]
+    if inStr:
+      result[i] = ' '
+      if c == '\\' and i + 1 < result.len:
+        result[i + 1] = ' '; inc i
+      elif c == '"': inStr = false
+    elif c == '"':
+      inStr = true; result[i] = ' '
+    elif c == '#':
+      for j in i..<result.len: result[j] = ' '
+      break
+    inc i
+
 proc pairsName(n: string): string =
   # Conservative Nim style-insensitive identifier comparison.
   n.toLowerAscii.replace("_", "")
@@ -572,6 +599,233 @@ proc parsePairsFor(line: string):
      arr in ["result", "pairs", "mpairs", "items"]:
     return
   (nomes[0], nomes[1], arr, true)
+
+proc firstWord(s: string): string =
+  var i = 0
+  while i < s.len and (s[i].isAlphaNumeric or s[i] == '_'): inc i
+  s[0..<i]
+
+# ---------- fatia 15 (2ª parte, estreita): let literal ----------
+# Só `let b: seq[int] = @[1, 2, 3]`, `let b = @[1, 2, 3]` e
+# `let b: seq[int] = @[]`, na indentação direta do proc, origem
+# única e nenhum uso ambíguo no corpo inteiro. Qualquer outra
+# forma (var, array, newSeq, cópia, openArray local, mutação,
+# alias, escape, chamada envolvendo o local, elemento não
+# literal, sombreamento) não é elegível: o loop não ganha fato
+# nenhum e o uncheckedParts avisa. Conservador de propósito.
+
+type LitLocal = object
+  name: string
+  lineNo: int
+  values: seq[string]  # literais normalizados (sem `_`)
+
+proc parseLitLocalDecl(line: string):
+    tuple[name: string, values: seq[string], ok: bool] =
+  if not line.startsWith("let "): return
+  let rest = line[4..^1].strip()
+  var i = 0
+  while i < rest.len and (rest[i].isAlphaNumeric or rest[i] == '_'):
+    inc i
+  if i == 0 or not (rest[0].isAlphaAscii or rest[0] == '_'): return
+  let name = rest[0..<i]
+  if name in ["result", "pairs", "mpairs", "items", "for", "in",
+              "let", "var", "const"]: return
+  var tail = rest[i..^1].strip()
+  var explicitType = false
+  if tail.startsWith(":"):
+    let eq = tail.find('=')
+    if eq < 0: return
+    let typ = tail[1..<eq].replace(" ", "")
+    if typ != "seq[int]": return
+    explicitType = true
+    tail = tail[eq..^1].strip()
+  if not tail.startsWith("=") or tail.startsWith("=="): return
+  let rhs = tail[1..^1].strip()
+  if not rhs.startsWith("@[") or not rhs.endsWith("]"): return
+  let inside = rhs[2..^2].strip()
+  var values: seq[string] = @[]
+  if inside.len == 0:
+    if not explicitType: return  # vazio só com tipo explícito
+  else:
+    for part in inside.split(','):
+      let e = part.strip()
+      var digits = e
+      var sign = ""
+      if digits.startsWith("-") or digits.startsWith("+"):
+        sign = if digits[0] == '-': "-" else: ""
+        digits = digits[1..^1]
+      if digits.len == 0 or
+         not digits.allCharsInSet(Digits + {'_'}) or
+         digits.startsWith("_") or digits.endsWith("_") or
+         "__" in digits:
+        return
+      let norm = digits.replace("_", "")
+      # faixa do int de 64 bits: literal fora dela nem compila
+      # como int no subset; não inventar valor
+      try:
+        discard parseBiggestInt(sign & norm)
+      except ValueError:
+        return
+      values.add sign & norm
+  (name, values, true)
+
+proc litLocalFacts(lit: LitLocal): seq[string] =
+  result.add lit.name & ".len == " & $lit.values.len
+  if lit.values.len > 0:
+    var mn = lit.values[0]
+    var mx = lit.values[0]
+    for v in lit.values:
+      if parseBiggestInt(v) < parseBiggestInt(mn): mn = v
+      if parseBiggestInt(v) > parseBiggestInt(mx): mx = v
+    # faixa esquemática: transfere para o elemento do loop
+    # pela mesma leitura da fatia 13; acesso direto ganha fato
+    # próprio em emitLine, este nome não é índice de ninguém
+    result.add lit.name & "[__lit_k] >= " & mn & " and " &
+               lit.name & "[__lit_k] <= " & mx
+    for i, v in lit.values:
+      result.add lit.name & "[" & $i & "] == " & v
+
+proc wordOccurrences(line, name: string): seq[int] =
+  ## posições de identificadores com o mesmo nome (comparação
+  ## conservadora estilo pairsName: variante de caixa/`_` conta)
+  var i = 0
+  while i < line.len:
+    if line[i].isAlphaAscii or line[i] == '_':
+      var j = i
+      while j < line.len and
+            (line[j].isAlphaNumeric or line[j] == '_'): inc j
+      if pairsName(line[i..<j]) == pairsName(name):
+        result.add i
+      i = j
+    else: inc i
+
+proc litUseAllowed(line, name: string): bool =
+  ## Toda ocorrência do local numa linha (que não é a declaração)
+  ## precisa ser leitura modelada: alvo de for conferido,
+  ## `b.len` fora de chamada, ou `b[idx]` lido fora de chamada
+  ## e sem escrita. O resto (alias, escape, chamada, mutação,
+  ## campo, nome pelado) desqualifica o local inteiro.
+  let code = stripStringsComments(line).strip()
+  let occ = wordOccurrences(code, name)
+  if occ.len == 0: return true
+  if code.startsWith("for "):
+    let inIdx = code.find(" in ")
+    if inIdx < 0: return false
+    let varPart = code[4..<inIdx].strip()
+    let rest = code[inIdx + 4..^1].strip(chars = {':', ' '})
+    # variável do loop com o mesmo nome: sombreamento ambíguo
+    for n in varPart.strip(chars = {'(', ')'}).split(','):
+      if pairsName(n.strip()) == pairsName(name): return false
+    if rest == name:
+      # for v in b: | for i, v in b:
+      let nomes = varPart.split(',').mapIt(it.strip())
+      return nomes.len in [1, 2] and nomes.allIt(
+        it.len > 0 and it.allCharsInSet(Letters + Digits + {'_'})) and
+        (nomes.len == 1 or pairsName(nomes[0]) != pairsName(nomes[1]))
+    let pf = parsePairsFor(code)
+    if pf.ok and pf.arr == name: return true
+    # for i in A ..< b.len: (leitura do comprimento no limite)
+    if occ.len == 1 and code.continuesWith(".len", occ[0] + name.len):
+      return true
+    return false
+  if code.startsWith("{."):
+    return false  # assume/invariant falando do local: fora
+  for pos in occ:
+    let after = pos + name.len
+    # dentro de chamada? '(' aberto antes, com nome de função
+    var depth = 0
+    var inCall = false
+    var k = 0
+    while k < pos:
+      if code[k] == '(':
+        inc depth
+        var m = k - 1
+        while m >= 0 and code[m] == ' ': dec m
+        if m >= 0 and (code[m].isAlphaNumeric or code[m] == '_'):
+          inCall = true
+      elif code[k] == ')':
+        dec depth
+        if depth == 0: inCall = false
+      inc k
+    if inCall: return false
+    if code.continuesWith(".len", after):
+      let tail = code[after + 4..^1].strip()
+      if tail.startsWith("(") or tail.startsWith("=") or
+         tail.startsWith("."):
+        return false
+      continue
+    if after < code.len and code[after] == '[':
+      var d = 0; var closeIdx = -1
+      for t in after..<code.len:
+        if code[t] == '[': inc d
+        elif code[t] == ']':
+          dec d
+          if d == 0: closeIdx = t; break
+      if closeIdx < 0: return false
+      # índice falando do próprio local: não modelado
+      if wordOccurrences(code[after..closeIdx], name).len > 0:
+        return false
+      let tail = code[closeIdx + 1..^1].strip()
+      if tail.startsWith("=") and not tail.startsWith("=="):
+        return false  # escrita em elemento
+      if tail.startsWith("+=") or tail.startsWith("-=") or
+         tail.startsWith("*=") or tail.startsWith("."):
+        return false
+      continue
+    return false  # nome pelado: alias/escape/chamada/mutação
+  true
+
+proc literalLocals(p: ProcInfo, knownProcs: HashSet[string]):
+    seq[LitLocal] =
+  ## locais elegíveis do proc, analisando o corpo inteiro antes
+  ## de qualquer prova: uma única declaração, sem sombra, e
+  ## todo uso posterior modelado.
+  if p.body.len == 0: return
+  let minIndent = p.body.mapIt(it.indent).min()
+  # nomes ligados em qualquer ponto (declaração ou variável de
+  # for): repetir o nome em outro lugar é sombreamento ambíguo
+  var bindings: seq[tuple[name: string, lineNo: int]] = @[]
+  for bl in p.body:
+    let code = stripStringsComments(bl.text).strip()
+    for kw in ["let ", "var ", "const "]:
+      if code.startsWith(kw):
+        let nm = firstWord(code[kw.len..^1].strip())
+        if nm.len > 0: bindings.add (nm, bl.lineNo)
+        break
+    if code.startsWith("for ") and " in " in code:
+      let varPart = code[4..<code.find(" in ")].strip()
+        .strip(chars = {'(', ')'})
+      for n in varPart.split(','):
+        let nm = n.strip()
+        if nm.len > 0 and
+           nm.allCharsInSet(Letters + Digits + {'_'}):
+          bindings.add (nm, bl.lineNo)
+  for bl in p.body:
+    let code = stripStringsComments(bl.text).strip()
+    let (name, values, ok) = parseLitLocalDecl(code)
+    if not ok: continue
+    if bl.indent != minIndent: continue
+    if p.params.anyIt(pairsName(it) == pairsName(name)): continue
+    if knownProcs.anyIt(pairsName(it) == pairsName(name)): continue
+    if pairsName(name) == "pairs": continue
+    if bindings.countIt(pairsName(it.name) == pairsName(name)) != 1:
+      continue
+    if p.requires.len > 0 and
+       wordOccurrences(p.requires, name).len > 0: continue
+    if p.ensures.len > 0 and
+       wordOccurrences(p.ensures, name).len > 0: continue
+    var eligible = true
+    for other in p.body:
+      if other.lineNo == bl.lineNo: continue
+      let ocode = stripStringsComments(other.text).strip()
+      if wordOccurrences(ocode, name).len == 0: continue
+      if other.lineNo < bl.lineNo or
+         not litUseAllowed(ocode, name):
+        eligible = false
+        break
+    if eligible:
+      result.add LitLocal(name: name, lineNo: bl.lineNo,
+                          values: values)
 
 proc elemRangeFacts(sourceFacts: seq[string], arr, elem: string,
                     bannedIdx: seq[string],
@@ -1107,7 +1361,8 @@ proc arithObligations(line: string,
 const IntLow = "-9223372036854775808"
 const IntHigh = "9223372036854775807"
 
-proc scopeForNames(p: var ProcInfo, builtinPairsSafe: bool) =
+proc scopeForNames(p: var ProcInfo, builtinPairsSafe: bool,
+                   litNames: seq[string] = @[]) =
   ## O SMT usa nomes planos. Só renomeia identificadores que escondem
   ## outro no for. Em "for i in 0 ..< i", o limite lê o i de fora.
   type Binding = tuple[indent: int, isFor: bool, name, alias: string]
@@ -1119,9 +1374,12 @@ proc scopeForNames(p: var ProcInfo, builtinPairsSafe: bool) =
     # Only normalize when the built-in zero-based iterator is unambiguous
     # in our restricted source subset and the name is still a parameter.
     let pf = parsePairsFor(bl.text)
-    if pf.ok and builtinPairsSafe and pf.arr in p.pairsParams and
+    if pf.ok and builtinPairsSafe and
+       (pf.arr in p.pairsParams or pf.arr in litNames) and
        not p.params.anyIt(pairsName(it) == "pairs") and
-       not bindings.anyIt(pairsName(it.name) in [pairsName(pf.arr), "pairs"]):
+       not bindings.anyIt(pairsName(it.name) == "pairs" or
+         (pairsName(it.name) == pairsName(pf.arr) and
+          pf.arr notin litNames)):
       bl.text = "for " & pf.idx & ", " & pf.elem & " in " &
                 pf.arr & ":"
     let isFor = bl.text.startsWith("for ")
@@ -1175,8 +1433,15 @@ proc obligations*(src: string): seq[Obligation] =
   for p in procs: byName[p.name] = p
 
   let builtinPairsSafe = pairsBuiltinScopeSafe(src)
+  var knownProcs = initHashSet[string]()
+  for name in byName.keys: knownProcs.incl name
   for p in procs.mitems:
-    scopeForNames(p, builtinPairsSafe)
+    # fatia 15b: elegibilidade analisada no corpo original,
+    # antes de renomear sombras do for
+    let lits = literalLocals(p, knownProcs)
+    var litByName = initTable[string, LitLocal]()
+    for lit in lits: litByName[lit.name] = lit
+    scopeForNames(p, builtinPairsSafe, lits.mapIt(it.name))
     var baseFacts: seq[string] = @[]
     # tamanhos nunca negativos e len é int (fatia 5: o teto é o que
     # prova `inc i` quando a condição diz `i < x.len`)
@@ -1388,6 +1653,24 @@ proc obligations*(src: string): seq[Obligation] =
     template emitLine(lineNo: int, line: string, ctxIn: seq[string],
                       persist: bool) =
       var ctx = ctxIn
+      # fatia 15b: acesso direto ao local literal ganha a faixa
+      # real dos valores (e o valor exato, se o índice é literal
+      # dentro do comprimento) só nesta linha
+      for (arrA, idxA) in findAccesses(line):
+        if arrA in litByName and litByName[arrA].values.len > 0:
+          let vals = litByName[arrA].values
+          var mn = vals[0]; var mx = vals[0]
+          for v in vals:
+            if parseBiggestInt(v) < parseBiggestInt(mn): mn = v
+            if parseBiggestInt(v) > parseBiggestInt(mx): mx = v
+          ctx.add arrA & "[" & idxA & "] >= " & mn & " and " &
+                  arrA & "[" & idxA & "] <= " & mx
+          try:
+            let iv = parseBiggestInt(idxA.strip())
+            if iv >= 0 and iv < vals.len:
+              ctx.add arrA & "[" & idxA & "] == " & vals[iv.int]
+          except ValueError:
+            discard
       var effective = line
       let (target, rhs, isAssign) = parseAssignment(line)
       # chamadas com ensures: o retorno vira variável conhecida.
@@ -1805,6 +2088,7 @@ proc obligations*(src: string): seq[Obligation] =
           # parâmetro do contrato
           let restIsParam = rest in p.params and
             rest notin localsDeclared.mapIt(it.name)
+          let restIsLit = rest in litByName
           if ',' in varPart:
             # fatia 11: `for i, v in a:` enumerado sobre
             # parâmetro do proc — i é índice de verdade e
@@ -1813,10 +2097,12 @@ proc obligations*(src: string): seq[Obligation] =
             # nenhum e o uncheckedParts avisa: lá a primeira
             # variável pode não ser índice.
             let nomes = varPart.split(',').mapIt(it.strip())
-            let exactPairsParam = builtinPairsSafe and restIsParam and
-              rest in p.pairsParams and
+            let exactPairsParam = builtinPairsSafe and
+              ((restIsParam and rest in p.pairsParams) or restIsLit) and
               not p.params.anyIt(pairsName(it) == "pairs") and
-              not localsDeclared.anyIt(pairsName(it.name) in [pairsName(rest), "pairs"])
+              not localsDeclared.anyIt(pairsName(it.name) == "pairs" or
+                (pairsName(it.name) == pairsName(rest) and
+                 not restIsLit))
             if nomes.len == 2 and exactPairsParam and
                nomes.allIt(it.len > 0 and
                  it.allCharsInSet(Letters + Digits + {'_'})):
@@ -1835,7 +2121,12 @@ proc obligations*(src: string): seq[Obligation] =
             elif rangeOp >= 0:
               ctx.add varName & " >= " & rest[0..<rangeOp].strip()
               ctx.add varName & " <= " & rest[rangeOp + 2..^1].strip()
-            elif restIsParam and varPart.len > 0 and
+            elif (restIsParam or
+                  (restIsLit and builtinPairsSafe and
+                   not p.params.anyIt(pairsName(it) == "pairs") and
+                   not localsDeclared.anyIt(
+                     pairsName(it.name) == "pairs"))) and
+                 varPart.len > 0 and
                  varPart.allCharsInSet(
                    Letters + Digits + {'_'}):
               # fatia 13: `for v in a:` só elemento, com `a`
@@ -1849,6 +2140,19 @@ proc obligations*(src: string): seq[Obligation] =
               elemName = varPart
               elemArray = rest
         if elemName.len > 0:
+          # fatia 15b: faixa real dos valores do literal vale
+          # para o elemento corrente (citando o vetor, para
+          # atribuição a v apagar o fato no trackUpdate)
+          if elemArray in litByName and
+             litByName[elemArray].values.len > 0:
+            let vals = litByName[elemArray].values
+            var mn = vals[0]; var mx = vals[0]
+            for v in vals:
+              if parseBiggestInt(v) < parseBiggestInt(mn): mn = v
+              if parseBiggestInt(v) > parseBiggestInt(mx): mx = v
+            ctx.add "((" & elemName & " >= " & mn & " and " &
+                    elemName & " <= " & mx & ") and (" &
+                    elemArray & ".len >= 0))"
           # faixa esquemática do requires vale para o elemento
           # corrente; a do assume anterior ao loop também, mas
           # lá nome ligado (local/iterador de fora) é elemento
@@ -2166,6 +2470,18 @@ proc obligations*(src: string): seq[Obligation] =
         emitLine(lineNo, line, baseFacts & facts & loopCtxAll() &
                  branchCtxAll() & whileCtxAll(), true)
         continue
+      # fatia 15b: declaração do local literal elegível vira
+      # fato (comprimento + faixa esquemática), sem obrigação
+      # da linha em si e sem igualdade falsa com o literal
+      block:
+        var isLitDecl = false
+        for lit in lits:
+          if lit.lineNo == lineNo:
+            isLitDecl = true
+            for f in litLocalFacts(lit):
+              if f notin facts: facts.add f
+            localsDeclared.add (lit.name, indent)
+        if isLitDecl: continue
       let (aTarget, aRhs, aOk) = parseAssignment(line)
       # result dentro de for não vira caminho próprio: a entrada
       # do loop já invalidou o valor de antes e o caminho que
@@ -2250,30 +2566,6 @@ proc obligations*(src: string): seq[Obligation] =
 # A varredura é conservadora no sentido honesto: na dúvida, avisa.
 # Ela não gera obrigação nova nem muda as contagens das fatias 1-5.
 
-proc stripStringsComments(line: string): string =
-  ## apaga literais de string e comentário (não confundir "+" em texto)
-  result = line
-  var inStr = false
-  var i = 0
-  while i < result.len:
-    let c = result[i]
-    if inStr:
-      result[i] = ' '
-      if c == '\\' and i + 1 < result.len:
-        result[i + 1] = ' '; inc i
-      elif c == '"': inStr = false
-    elif c == '"':
-      inStr = true; result[i] = ' '
-    elif c == '#':
-      for j in i..<result.len: result[j] = ' '
-      break
-    inc i
-
-proc firstWord(s: string): string =
-  var i = 0
-  while i < s.len and (s[i].isAlphaNumeric or s[i] == '_'): inc i
-  s[0..<i]
-
 proc wordsIn(s: string): seq[string] =
   var i = 0
   while i < s.len:
@@ -2313,6 +2605,13 @@ proc uncheckedParts*(src: string): seq[string] =
   for p in procs:
     known.incl p.name
     byName[p.name] = p
+  # fatia 15b: locais literais elegíveis por proc (nome único;
+  # proc sobrecarregado com mesmo nome não entra)
+  var litsByProc = initTable[string, seq[LitLocal]]()
+  for p in procs:
+    if procs.countIt(it.name == p.name) == 1:
+      litsByProc[p.name] = literalLocals(p, known)
+  var litActive = initTable[string, LitLocal]()
 
   type Block = tuple[indent: int, kind: string, elifs: int]
   var stack: seq[Block] = @[]
@@ -2483,6 +2782,9 @@ proc uncheckedParts*(src: string): seq[string] =
             var ranged = false
             for (acc, _) in elemRanges:
               if acc == access: ranged = true
+            if name in litActive and
+               litActive[name].values.len > 0:
+              ranged = true  # faixa real do literal (fatia 15b)
             if operand and not ranged:
               warn(lineNo, "overflow de " & access & " não " &
                    "conferido (sem faixa do elemento no " &
@@ -2507,7 +2809,7 @@ proc uncheckedParts*(src: string): seq[string] =
         warn(procSigLine, "proc `" & procName & "` sem corpo " &
              "analisado", "")
       stack = @[]; elemRanges = @[]; prevBodyCode = ""
-      localsU = @[]
+      localsU = @[]; litActive.clear()
       if line.startsWith("proc ") or line.startsWith("func "):
         mode = "proc"; procBodyLines = 0; procSigLine = lineNo
         procName = firstWord(line.splitWhitespace()[1])
@@ -2662,6 +2964,7 @@ proc uncheckedParts*(src: string): seq[string] =
         let alvoIsParam = procName in byName and
           alvo in byName[procName].params and
           alvo notin localsU.mapIt(it.name)
+        let alvoIsLit = alvo in litActive
         if ',' notin varPart:
           okFor = rangeOpAtTopLevel(rest) >= 0 or
             # fatia 13: `for v in a:` só elemento, com `a`
@@ -2670,7 +2973,11 @@ proc uncheckedParts*(src: string): seq[string] =
             # não-parâmetro continua avisado.
             (varPart.len > 0 and
              varPart.allCharsInSet(Letters + Digits + {'_'}) and
-             alvoIsParam)
+             (alvoIsParam or (alvoIsLit and builtinPairsSafe and
+              procName in byName and
+              not byName[procName].params.anyIt(
+                pairsName(it) == "pairs") and
+              not localsU.anyIt(pairsName(it.name) == "pairs"))))
         else:
           # fatia 11: enumerado `for i, v in a:` só entra
           # quando `a` é parâmetro do proc (no subset,
@@ -2686,13 +2993,19 @@ proc uncheckedParts*(src: string): seq[string] =
           let pf = parsePairsFor(line)
           let pfIsParam = pf.ok and builtinPairsSafe and
             procName in byName and
-            pf.arr in byName[procName].pairsParams and
+            (pf.arr in byName[procName].pairsParams or
+             pf.arr in litActive) and
             not byName[procName].params.anyIt(pairsName(it) == "pairs") and
-            not localsU.anyIt(pairsName(it.name) in [pairsName(pf.arr), "pairs"])
-          let implicitPairsSafe = builtinPairsSafe and alvoIsParam and
-            alvo in byName[procName].pairsParams and
+            not localsU.anyIt(pairsName(it.name) == "pairs" or
+              (pairsName(it.name) == pairsName(pf.arr) and
+               pf.arr notin litActive))
+          let implicitPairsSafe = builtinPairsSafe and
+            ((alvoIsParam and alvo in byName[procName].pairsParams) or
+             alvoIsLit) and
             not byName[procName].params.anyIt(pairsName(it) == "pairs") and
-            not localsU.anyIt(pairsName(it.name) in [pairsName(alvo), "pairs"])
+            not localsU.anyIt(pairsName(it.name) == "pairs" or
+              (pairsName(it.name) == pairsName(alvo) and
+               not alvoIsLit))
           okFor = (nomes.len == 2 and
             nomes.allIt(it.strip().len > 0 and
               it.strip().allCharsInSet(
@@ -2743,6 +3056,7 @@ proc uncheckedParts*(src: string): seq[string] =
         warn(lineNo, "`else` sem `if` correspondente no subset " &
              "(ex.: else de case/try)", trecho)
     # atribuições fora do formato simples
+    var skipScan = false
     if fw in ["let", "var", "const"]:
       let rest = line[fw.len..^1].strip()
       # fatia 13: registra o local declarado (sombreamento)
@@ -2753,6 +3067,22 @@ proc uncheckedParts*(src: string): seq[string] =
          (',' in rest.split('=')[0] and ':' notin rest.split('=')[0]):
         warn(lineNo, "declaração múltipla/desestruturação fora " &
              "do subset, não conferida", trecho)
+      # fatia 15b: literal elegível entra sem aviso; literal
+      # fora do escopo estreito avisa uma vez, aqui
+      let (litName, _, litOk) = parseLitLocalDecl(line)
+      if litOk:
+        var eligibleLit: LitLocal
+        var foundLit = false
+        for lit in litsByProc.getOrDefault(procName):
+          if lit.lineNo == lineNo:
+            eligibleLit = lit; foundLit = true
+        if foundLit:
+          litActive[eligibleLit.name] = eligibleLit
+        else:
+          warn(lineNo, "local literal `" & litName & "` fora do " &
+               "escopo estreito (origem/uso/sombra não modelados), " &
+               "não conferido", trecho)
+        skipScan = true
       let colon = rest.find(':')
       let eq = rest.find('=')
       if colon >= 0 and (eq < 0 or colon < eq):
@@ -2776,8 +3106,9 @@ proc uncheckedParts*(src: string): seq[string] =
             Letters + Digits + {'_'}):
           warn(lineNo, "`" & fw & "` em alvo que não é variável " &
                "simples não é conferido", trecho)
-    scanExpr(lineNo, code, trecho, false)
-    scanVectorOverflow(lineNo, code, trecho)
+    if not skipScan:
+      scanExpr(lineNo, code, trecho, false)
+      scanVectorOverflow(lineNo, code, trecho)
   if mode == "proc" and procBodyLines == 0:
     warn(procSigLine, "proc `" & procName & "` sem corpo analisado",
          "")

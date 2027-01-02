@@ -2373,4 +2373,348 @@ try: runtimeImplicitNonzero(nonzero, [0,1,2])
 except IndexDefect: implicitCaught = true
 check(implicitCaught, "runtime: implicit pairs ordinal array is not zero-based")
 
+
+# Fatia 15 (2a parte, estreita): let local seq[int] de literal.
+let f15b = obligations(readFile("examples/fatia15b_local_literal.nim"))
+check(f15b.len == 8, "fatia15b exemplo gera 8 obrigacoes")
+var f15bProvadas = 0
+for ob in f15b:
+  if checkWithZ3(ob, z3).proved: inc f15bProvadas
+check(f15bProvadas == 8, "fatia15b: 8/8 provadas (local literal)")
+check(uncheckedParts(
+        readFile("examples/fatia15b_local_literal.nim")).len == 0,
+      "fatia15b: sem nao-conferido")
+let f15be = obligations(
+  readFile("examples/fatia15b_local_literal_errado.nim"))
+check(f15be.len == 4, "fatia15b errado gera 4 obrigacoes")
+var f15beProvadas = 0
+for ob in f15be:
+  if checkWithZ3(ob, z3).proved: inc f15beProvadas
+check(f15beProvadas == 1, "fatia15b errado: 1/4 provadas")
+check(uncheckedParts(
+        readFile("examples/fatia15b_local_literal_errado.nim")).len == 0,
+      "fatia15b errado: sem nao-conferido")
+
+checkFor("""
+proc f(): int =
+  let b: seq[int] = @[10, 20, 30]
+  for v in b:
+    echo v + 1
+""", [true], "local literal: elemento com faixa real")
+checkFor("""
+proc f(): int =
+  let b = @[-5, 7]
+  for i, v in b:
+    discard b[i] + v
+""", [true, true], "local literal: enumerado indice e elemento")
+checkFor("""
+proc f(): int =
+  let b = @[5, 6]
+  for i, v in pairs(b):
+    discard b[i]
+""", [true], "local literal: pairs sem parenteses")
+checkFor("""
+proc f(n: int): int =
+  let b = @[1, 2]
+  for (i, v) in pairs(b):
+    if n == 0:
+      break
+    discard 10 div n
+""", [true], "local literal: guarda que sai por break")
+checkFor("""
+proc f(n: int): int =
+  let b = @[1, 2]
+  for v in b:
+    if n == 0:
+      continue
+    discard 10 div n
+""", [true], "local literal: guarda que sai por continue")
+checkFor("""
+proc f(i: int): int {.requires: i > 0.} =
+  let b = @[1, 2]
+  for i, v in b:
+    discard 10 div i
+  discard 10 div i
+""", [false, true], "local literal: sombra de parametro restaura")
+checkFor("""
+proc f(): int =
+  let b = @[1, 2]
+  for i, v in b:
+    i = 9999
+    discard b[i]
+    v = 9223372036854775807
+    echo v + 1
+""", [false, false], "local literal: atribuir a i/v apaga limite e faixa")
+checkFor("""
+proc f(): int {.ensures: result == 20.} =
+  let b = @[10, 20, 30]
+  result = b[1]
+""", [true, true], "local literal: valor exato por indice literal")
+checkFor("""
+proc f(): int {.ensures: result == 3.} =
+  let b: seq[int] = @[7, 8, 9]
+  result = b.len
+""", [true], "local literal: comprimento exato")
+checkFor("""
+proc f(): int =
+  let b = @[4, 5, 6]
+  for i in 0 ..< b.len:
+    discard b[i]
+""", [true], "local literal: intervalo ate b.len")
+checkFor("""
+proc f(a: openArray[int]) {.requires: a[k] >= 0 and a[k] <= 1000.} =
+  let b = @[1, 2]
+  for (i, v) in pairs(b):
+    for (j, w) in pairs(a):
+      echo v + w
+""", [true], "local literal: pairs dentro de pairs de parametro")
+# tres contraexemplos obrigatorios, com oraculo runtime abaixo
+checkFor("""
+proc f(): int {.ensures: result == 1.} =
+  let b: seq[int] = @[]
+  result = 0
+  for v in b:
+    result = 1
+""", [false], "local literal vazio: zero voltas nao cobre ensures")
+checkFor("""
+proc f(): int {.ensures: result <= 1000.} =
+  let b = @[2000]
+  result = b[0]
+""", [true, false], "local literal: elemento fora da faixa refuta")
+checkFor("""
+proc f(a: openArray[int]): int =
+  let b = @[1, 2, 3]
+  for i, v in b:
+    discard a[i]
+""", [false], "local literal: indice nao garante outro vetor")
+
+# rejeicoes: cada forma fora do subset estreito avisa
+for (nome, src) in [
+  ("var literal", """
+proc f(): int =
+  var b = @[1, 2]
+  for i, v in b:
+    discard b[i]
+"""),
+  ("array ordinal", """
+proc f(): int =
+  let b: array[1..3, int] = [1, 2, 3]
+  for i, v in b:
+    discard b[i]
+"""),
+  ("newSeq", """
+proc f(): int =
+  let b = newSeq[int](3)
+  for v in b:
+    result = v
+"""),
+  ("copia de parametro", """
+proc f(a: seq[int]): int =
+  let b = a
+  for v in b:
+    result = v
+"""),
+  ("openArray local", """
+proc f(a: openArray[int]): int =
+  let b: openArray[int] = a
+  for v in b:
+    result = v
+"""),
+  ("mutacao add", """
+proc f(): int =
+  let b = @[1, 2]
+  b.add(3)
+  for v in b:
+    result = v
+"""),
+  ("mutacao setLen", """
+proc f(): int =
+  let b = @[1, 2]
+  b.setLen(0)
+  for v in b:
+    result = v
+"""),
+  ("mutacao del", """
+proc f(): int =
+  let b = @[1, 2]
+  b.del(0)
+  for v in b:
+    result = v
+"""),
+  ("escrita em elemento", """
+proc f(): int =
+  let b = @[1, 2]
+  b[0] = 9
+  for v in b:
+    result = v
+"""),
+  ("reatribuicao", """
+proc f(): int =
+  let b = @[1, 2]
+  b = @[3]
+  for v in b:
+    result = v
+"""),
+  ("alias", """
+proc f(): int =
+  let b = @[1, 2]
+  let c = b
+  for v in c:
+    result = v
+"""),
+  ("escape return", """
+proc f(): seq[int] =
+  let b = @[1, 2]
+  return b
+"""),
+  ("chamada com local", """
+proc g(a: seq[int]): int {.ensures: result >= 0.} =
+  result = 0
+proc f(): int =
+  let b = @[1, 2]
+  result = g(b)
+"""),
+  ("chamada com b.len", """
+proc g(n: int): int {.ensures: result >= 0.} =
+  result = 0
+proc f(): int =
+  let b = @[1, 2]
+  result = g(b.len)
+"""),
+  ("elemento expressao", """
+proc f(x: int): int =
+  let b = @[1, x]
+  for v in b:
+    result = v
+"""),
+  ("elemento chamada", """
+proc g(): int {.ensures: result >= 0.} =
+  result = 0
+proc f(): int =
+  let b = @[1, g()]
+  for v in b:
+    result = v
+"""),
+  ("sombra de parametro", """
+proc f(b: int): int =
+  let b = @[1, 2]
+  for v in b:
+    result = v
+"""),
+  ("redeclaracao", """
+proc f(): int =
+  let b = @[1, 2]
+  let b = @[3]
+  for v in b:
+    result = v
+"""),
+  ("variavel do loop com mesmo nome", """
+proc f(): int =
+  let b = @[1, 2]
+  for b in b:
+    result = b
+"""),
+  ("declaracao aninhada", """
+proc f(n: int): int =
+  if n == 0:
+    let b = @[1, 2]
+    for v in b:
+      result = v
+"""),
+  ("vazio sem tipo", """
+proc f(): int =
+  let b = @[]
+  for v in b:
+    result = v
+"""),
+  ("tipo errado", """
+proc f(): int =
+  let b: seq[string] = @[1, 2]
+  for v in b:
+    result = v
+"""),
+  ("mpairs local", """
+proc f(): int =
+  let b = @[1, 2]
+  for (i, v) in mpairs(b):
+    result = v
+"""),
+  ("items tupla local", """
+proc f(): int =
+  let b = @[1, 2]
+  for (i, v) in items(b):
+    result = v
+"""),
+  ("pairs expressao local", """
+proc f(): int =
+  let b = @[1, 2, 3]
+  for (i, v) in pairs(b[0 .. 1]):
+    result = v
+"""),
+  ("assume sobre local", """
+proc f(): int =
+  let b = @[1, 2]
+  {.assume: b.len == 99.}
+  for v in b:
+    result = v
+"""),
+  ("uso antes da declaracao", """
+proc f(): int =
+  for v in b:
+    result = v
+  let b = @[1, 2]
+"""),
+  ("import pairs local", """
+import custom_iterator
+proc f(): int =
+  let b = @[1, 2]
+  for (i, v) in pairs(b):
+    discard b[i]
+"""),
+]:
+  check(uncheckedParts(src).len > 0,
+        "local literal fora do subset avisado: " & nome)
+# var literal nao ganha fato de indice
+let varLit = """
+proc f(): int =
+  var b = @[1, 2]
+  for i, v in b:
+    discard b[i]
+"""
+check(not checkWithZ3(obligations(varLit)[0], z3).proved,
+      "var literal: indice nao prova")
+
+# Oraculos runtime da fatia 15b: corpos reais compilados.
+proc runtimeLitVazio(): int =
+  let b: seq[int] = @[]
+  result = 0
+  for v in b:
+    result = 1
+proc runtimeLitFaixa(): int =
+  let b = @[2000]
+  result = b[0]
+proc runtimeLitOutro(a: openArray[int]): int =
+  let b = @[1, 2, 3]
+  for i, v in b:
+    discard a[i]
+    result = i
+proc runtimeLitSoma(): int =
+  let b: seq[int] = @[10, 20, 30]
+  for v in b:
+    result += v
+check(runtimeLitVazio() == 0,
+      "oraculo runtime: literal vazio devolve 0, nao 1")
+check(runtimeLitFaixa() == 2000 and runtimeLitFaixa() > 1000,
+      "oraculo runtime: elemento literal 2000 fora da faixa")
+var litOutroDefect = false
+try:
+  discard runtimeLitOutro([0, 0])
+except IndexDefect:
+  litOutroDefect = true
+check(litOutroDefect,
+      "oraculo runtime: indice do local estoura outro vetor")
+check(runtimeLitSoma() == 60,
+      "oraculo runtime: soma do literal confere")
+
+
 echo "OK total ", checks, " checks"
