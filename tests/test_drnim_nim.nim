@@ -1526,4 +1526,290 @@ check(uncheckedParts(sombraLocal).len == 1 and
       not checkWithZ3(obligations(sombraLocal)[0], z3).proved,
       "local sombreando parametro: avisado e nao prova")
 
+# PR #6 regressao: caminhos dentro de loop possivelmente vazio
+# nao garantem retorno/atribuicao em if externo. checkFor exige
+# cobertura completa e modelo real de Z3 no caminho refutado.
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    for j in 0 ..< a.len:
+      return 1
+  else:
+    return 1
+""", [true, true, false], "retorno em for possivelmente vazio nao cobre if externo")
+
+checkFor("""
+proc f(a, b: openArray[int], i: int): int {.requires: i < b.len.} =
+  if i < 0:
+    for j in 0 ..< a.len:
+      return 1
+  result = b[i]
+""", [false], "retorno em for possivelmente vazio nao vaza guarda externa")
+
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      return 1
+  else:
+    return 1
+""", [true, true, true, false], "retorno em while possivelmente vazio nao cobre if externo")
+
+checkFor("""
+proc f(a, b: openArray[int], i: int): int {.requires: i < b.len.} =
+  if i < 0:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      return 1
+  result = b[i]
+""", [true, false], "retorno em while possivelmente vazio nao vaza guarda externa")
+
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      result = 1
+      inc j
+  else:
+    result = 1
+""", [true, true, true, true, true, false], "atribuicao em while possivelmente vazio nao cobre if externo")
+
+checkFor("""
+proc f(a: openArray[int], i: int): int {.requires: i < a.len.} =
+  for j in 0 ..< 1:
+    if i < 0:
+      return 1
+    result = a[i]
+""", [true], "if dentro de for mantem guarda apos retorno direto")
+
+# Oraculos de execucao Nim: mesmos corpos, sem pragmas do verificador.
+proc runtimeForReturnZero(a: openArray[int], t: int): int =
+  result = -1
+  if t == 0:
+    for j in 0 ..< a.len:
+      return 1
+  else:
+    return 1
+
+proc runtimeWhileReturnZero(a: openArray[int], t: int): int =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      return 1
+  else:
+    return 1
+
+proc runtimeWhileAssignZero(a: openArray[int], t: int): int =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      result = 1
+      inc j
+  else:
+    result = 1
+
+proc runtimeForReturnGuard(a, b: openArray[int], i: int): int =
+  if i < 0:
+    for j in 0 ..< a.len:
+      return 1
+  result = b[i]
+
+proc runtimeWhileReturnGuard(a, b: openArray[int], i: int): int =
+  if i < 0:
+    var j = 0
+    while j < a.len:
+      return 1
+  result = b[i]
+
+proc runtimeNestedIfLoopGuard(a: openArray[int], i: int): int =
+  for j in 0 ..< 1:
+    if i < 0:
+      return 1
+    result = a[i]
+
+let emptyLoopFixture: seq[int] = @[]
+check(runtimeForReturnZero(emptyLoopFixture, 0) == -1,
+      "oraculo runtime: for vazio devolve -1")
+check(runtimeWhileReturnZero(emptyLoopFixture, 0) == -1,
+      "oraculo runtime: while vazio devolve -1")
+check(runtimeWhileAssignZero(emptyLoopFixture, 0) == -1,
+      "oraculo runtime: atribuicao em while vazio nao executa")
+var forGuardDefect = false
+try:
+  discard runtimeForReturnGuard(emptyLoopFixture, [0], -1)
+except IndexDefect:
+  forGuardDefect = true
+check(forGuardDefect, "oraculo runtime: indice negativo apos for vazio falha")
+var whileGuardDefect = false
+try:
+  discard runtimeWhileReturnGuard(emptyLoopFixture, [0], -1)
+except IndexDefect:
+  whileGuardDefect = true
+check(whileGuardDefect, "oraculo runtime: indice negativo apos while vazio falha")
+check(runtimeNestedIfLoopGuard(emptyLoopFixture, -1) == 1 and
+      runtimeNestedIfLoopGuard([9], 0) == 9,
+      "oraculo runtime: guarda direta em if dentro de loop continua valida")
+
+# Requires de chamadas irmas nao pode usar ensures da propria
+# chamada nem de uma irma: ambas podem violar o contrato.
+checkFor("""
+proc f(n: int): int {.requires: n > 0, ensures: n > 0 and result == 1.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0 and result == -1.} =
+  result = -1
+proc uses() =
+  let n = 0
+  let x = f(n) + g(n)
+  echo x
+""", [true, true, true, false, false], "chamadas irmas invalidas refutam com modelo")
+checkFor("""
+proc f(n: int): int {.requires: n > 0, ensures: n > 0 and result == 1.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0 and result == -1.} =
+  result = -1
+proc uses() =
+  let x = f(1) + g(-1)
+  echo x
+""", [true, true, true, true, true], "chamadas irmas validas continuam provadas")
+block:
+  let candidate = """
+proc f(n: int): int {.requires: n > 0, ensures: n > 0.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0.} =
+  result = -1
+proc uses() =
+  let x = f(0) + g(0)
+  echo x
+"""
+  let obs = obligations(candidate)
+  check(uncheckedParts(candidate).len == 0, "sem aviso espurio: f(0) + g(0)")
+  var rejected = 0
+  for ob in obs:
+    if "contrato de " in ob.desc and not checkWithZ3(ob, z3).proved:
+      inc rejected
+  check(rejected == 2, "requires constantes refutados: f(0) + g(0)")
+block:
+  let candidate = """
+proc f(n: int): int {.requires: n > 0, ensures: n > 0.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0.} =
+  result = -1
+proc uses() =
+  let x = g(0) + f(0)
+  echo x
+"""
+  let obs = obligations(candidate)
+  check(uncheckedParts(candidate).len == 0, "sem aviso espurio: g(0) + f(0)")
+  var rejected = 0
+  for ob in obs:
+    if "contrato de " in ob.desc and not checkWithZ3(ob, z3).proved:
+      inc rejected
+  check(rejected == 2, "requires constantes refutados: g(0) + f(0)")
+proc runtimeCallerF(n: int): int =
+  doAssert n > 0
+  result = 1
+proc runtimeCallerG(n: int): int =
+  doAssert n < 0
+  result = -1
+var runtimeBadCalls = 0
+try:
+  discard runtimeCallerF(0)
+except AssertionDefect:
+  inc runtimeBadCalls
+try:
+  discard runtimeCallerG(0)
+except AssertionDefect:
+  inc runtimeBadCalls
+check(runtimeBadCalls == 2 and runtimeCallerF(1) + runtimeCallerG(-1) == 0,
+      "oraculo runtime: duas precondicoes falsas e duas validas")
+checkFor("""
+proc inner(n: int): int {.requires: n > 0, ensures: result > 0.} =
+  result = 1
+proc outer(n: int): int {.requires: n > 0, ensures: result > 0.} =
+  result = 1
+proc uses() =
+  let x = outer(inner(2))
+  echo x
+""", [true, true, true, true], "chamada aninhada valida nao quebra substituicao")
+block:
+  let candidate = """
+proc inner(n: int): int {.requires: n > 0, ensures: n > 0 and result > 0.} =
+  result = 1
+proc outer(n: int): int {.requires: n > 0, ensures: result > 0.} =
+  result = 1
+proc uses() =
+  let x = outer(inner(0))
+  echo x
+"""
+  let obs = obligations(candidate)
+  var rejectedInner = false
+  for ob in obs:
+    if "contrato de inner" in ob.desc and not checkWithZ3(ob, z3).proved:
+      rejectedInner = true
+  check(uncheckedParts(candidate).len == 0 and obs.len == 4 and rejectedInner, "chamada aninhada nao usa ensures externo para requires interno")
+block:
+  let candidate = """
+proc f(x: int): int {.ensures: result > 0.} =
+  result = 1
+proc g(a: openArray[int]): int =
+  result = f(a[a.len])
+"""
+  let avisos = uncheckedParts(candidate)
+  check(avisos.join(" ").contains("argumento com acesso/conta"), "argumento com indice em chamada com ensures fica nao conferido")
+block:
+  let candidate = """
+proc f(x: int): int {.ensures: result > 0.} =
+  result = 1
+proc g(n: int): int =
+  result = f(n + 1)
+"""
+  let avisos = uncheckedParts(candidate)
+  check(avisos.join(" ").contains("argumento com acesso/conta"), "argumento com conta em chamada com ensures fica nao conferido")
+proc runtimeArgumentF(x: int): int =
+  result = 1
+proc runtimeArgumentIndex(a: openArray[int]): int =
+  result = runtimeArgumentF(a[a.len])
+proc runtimeArgumentArith(n: int): int =
+  result = runtimeArgumentF(n + 1)
+var hiddenIndexDefect = false
+try:
+  discard runtimeArgumentIndex([0])
+except IndexDefect:
+  hiddenIndexDefect = true
+check(hiddenIndexDefect, "oraculo runtime: argumento indexado fora da faixa")
+var hiddenOverflowDefect = false
+try:
+  discard runtimeArgumentArith(high(int))
+except OverflowDefect:
+  hiddenOverflowDefect = true
+check(hiddenOverflowDefect, "oraculo runtime: argumento aritmetico estoura")
+block:
+  let candidate = """
+proc f(x: int): int {.ensures: result > 0.} =
+  result = 1
+proc g(n: int): int {.ensures: result == n.} =
+  result = n
+proc h(n: int): int =
+  result = f(g(n) + 1)
+"""
+  check(uncheckedParts(candidate).join(" ").contains("argumento com acesso/conta"), "conta escondida depois de chamada aninhada fica nao conferida")
+proc runtimeNestedArgumentIdentity(n: int): int = n
+proc runtimeNestedArgument(n: int): int =
+  result = runtimeArgumentF(runtimeNestedArgumentIdentity(n) + 1)
+var nestedHiddenOverflow = false
+try:
+  discard runtimeNestedArgument(high(int))
+except OverflowDefect:
+  nestedHiddenOverflow = true
+check(nestedHiddenOverflow, "oraculo runtime: conta aninhada em argumento estoura")
 echo "OK total ", checks, " checks"
