@@ -1,6 +1,6 @@
 # drnim-nim — prova antes de rodar, em Nim puro
 
-Fatias 1-9 (2026-12-30 a 2027-01-01), no estilo do torchnim: repo
+Fatias 1-13 (2026-12-30 a 2027-01-02), no estilo do torchnim: repo
 próprio, fatias pequenas testadas.
 
 ## A ideia em português claro
@@ -248,6 +248,176 @@ Resultado medido: `examples/fatia9_fjliteral_original.nim`
 não conferidos, exit 0**. Suíte com **115 checks** verdes
 (104 das fatias 1-8 + 11 novos, Nim 2.4.4).
 
+## O que a fatia 10 adicionou (testado, 2027-01-01)
+
+**Contexto aninhado.** Antes, `if` dentro de `if` perdia a
+condição do bloco de fora (e era avisado como não conferido) —
+código válido refutava. Agora os contextos abertos ficam numa
+pilha por indentação e a linha corrente enxerga todos os
+blocos que a contêm: `if`/`for` aninhados em qualquer
+combinação e `while` dentro de `if`/`for` provam com o
+contexto de fora junto. O escopo de `for` que entrou pelo
+PR #4 (iterador sombreado renomeado, fato de dentro do loop
+não vaza, caminho de zero voltas conferido) continua valendo.
+
+Junto vieram as proteções que o contexto mais fundo exige:
+
+- **Atribuir apaga o fato**: condição de `if` e limite de `for`
+  descrevem o valor de antes; depois de `i = 9999` dentro da
+  guarda, o `a[i]` seguinte refuta como deve. Fato com `and`
+  perde só o pedaço que fala da variável mudada.
+- **Cobertura honesta**: `if/else` de dentro cobrindo os dois
+  ramos não dispensa o caminho do fim do `if` de fora, e
+  `if/else` dentro de `for` não dispensa o caminho de zero
+  voltas. Guarda com `return` aninhada dentro de outro `if`
+  deixa a negação valendo no resto do ramo de fora.
+
+Resultado medido: `examples/fatia10_aninhado.nim` **8/8
+provadas, 0 não conferidos, exit 0** (busca com guarda
+aninhada + matriz com `for` dentro de `for`). Suíte com
+**175 checks** verdes (168 até o PR #4 + 7 novos, Nim 2.4.4).
+
+## O que a fatia 11 adicionou (testado, 2027-01-01)
+
+Terceiro trecho real de projeto: o arquivo de células da
+**montadora PoE2** (`montadora/examples/montadora_etapa16.nim`),
+que guarda a melhor build de cada combinação grupo × perfil ×
+faixa de EHP em `arquivo[idxCelula(gi, pi, fi)]`, com o
+arquivo dimensionado `grupos.len * perfis.len * faixasEhp.len`
+(3 perfis, 4 faixas). Como está hoje, sem contrato, nada
+prova: o `idxCelula` sozinho não garante `gi`/`pi`/`fi` na
+faixa — quem chama mantém isso, mas o contrato está implícito
+e espalhado em três lugares (`gi` do loop sobre grupos, `pi`
+do enumerado sobre perfis, `fi` do `faixaDe`). Com o contrato
+escrito — arquivo com `grupos.len * 12` posições, `gi`/`pi`
+dentro da faixa e `fi` vindo do `ensures` provado do
+`faixaDe` (`0 <= result < 4`) — prova inteiro, inclusive o
+segundo chamador real, que varre o arquivo com loops
+enumerados. A montadora **não foi alterada**; o equivalente
+explícito lá seria um `doAssert gi in 0 ..< grupos.len and
+pi in 0 ..< perfis.len and fi in 0 ..< faixasEhp.len` na
+entrada do `idxCelula`.
+
+Aplicar no trecho expôs dois buracos do verificador, fechados
+nesta fatia:
+
+- **`for i, v in a:` enumerado entra na prova**: era avisado
+  como não conferido e o índice refutava, mesmo sendo a forma
+  dos dois chamadores reais. Agora, com `a` parâmetro do proc,
+  `0 <= i < a.len` e `v == a[i]` valem no corpo, com o mesmo
+  escopo e sombreamento do `for` de intervalo (atribuir ao
+  índice apaga o limite). Enumerado sobre tabela/local ou com
+  desestruturação (`for i, (lo, hi) in faixas:`) continua
+  avisado — lá a primeira variável não é índice garantido.
+- **Contrato de quem tem `requires` + `ensures` é cobrado**:
+  a chamada com `ensures` era substituída pela variável de
+  retorno antes de gerar a obrigação de contrato, então dava
+  pra usar a promessa violando o `requires` e sair com exit
+  0. Agora a obrigação vem da chamada original (e o `ensures`
+  da própria chamada não prova o contrato dela).
+
+Resultado medido: `examples/fatia11_montadora_original.nim`
+**0/9 provadas, 9 refutadas, exit 1**;
+`examples/fatia11_montadora_contrato.nim` **13/13 provadas,
+0 não conferidos, exit 0**. Suíte com **192 checks** verdes
+(175 das fatias 1-10 + 17 novos, Nim 2.4.4).
+
+## O que a fatia 12 adicionou (testado, 2027-01-01)
+
+**Contexto dentro de `while`.** Era o limite que sobrava da
+fatia 10: `while` dentro de `while` e `if`/`for` dentro de
+`while` eram avisados como não conferidos e o corpo do
+`while` era lido em bloco plano, sem o contexto de fora.
+Agora o `while` entra na mesma pilha de contexto do `if`/`for`:
+o bloco de dentro enxerga condição e invariante do loop de
+fora, limite do `for` e condição do `if` — matriz com dois
+`while`, `if` dentro de `while` usando a condição dele e
+`for` dentro de `while` provam inteiros.
+
+Junto vieram as proteções que o aninhamento exige, porque
+contexto que vaza prova coisa falsa:
+
+- **Fato sobre variável atribuída no loop não vaza**: guarda
+  de `if`, limite de `for`, condição/invariante de `while` de
+  fora e pedaço do `requires` que falam de variável mudada
+  dentro do loop são apagados na entrada (não valem na volta
+  seguinte) e não voltam na saída (não valem depois do loop).
+  O que restabelece fato depois do loop é o invariante
+  provado — ele vira fato na saída. Faixa de elemento no
+  `requires` (`a[i] >= 0`) é esquemática e continua valendo
+  pro elemento corrente enquanto o vetor não muda.
+- **Manutenção do invariante por caminho**: antes os efeitos
+  do corpo eram compostos em bloco plano, uma vez só — com
+  `if` dentro isso provaria invariante falso (atribuição
+  condicional composta como se sempre executasse) e com loop
+  interno contaria o incremento uma vez só. Agora cada ramo
+  do `if` gera um caminho de manutenção e loop aninhado vira
+  valor desconhecido mais o invariante dele e a condição
+  negada na saída. Invariante que o ramo sem `if` quebra
+  refuta, como deve; invariante de fora dizendo `j <= 1` com
+  `while` interno incrementando `j` até o fim também refuta.
+- **Guarda com `return` dentro do `while`** deixa a negação
+  valendo no resto da volta (não depois do loop), e
+  `result` atribuído dentro do `while` (direto ou em
+  if/else) vira caminho de `ensures`, com o valor de antes
+  cobrindo o caminho de zero voltas. `inc result` dentro do
+  loop não é caminho registrado e invalida o valor antigo —
+  o `ensures` refuta em vez de provar com valor velho.
+
+Resultado medido: `examples/fatia12_while_aninhado.nim`
+**22/22 provadas, 0 não conferidos, exit 0** (matriz com
+`while` dentro de `while`, `if` dentro de `while` e `for`
+dentro de `while`). Suíte com **292 checks** verdes
+(192 das fatias 1-11 + 100 novos, Nim 2.4.4).
+
+## O que a fatia 13 adicionou (testado, 2027-01-02)
+
+**`for v in a:` só com o elemento** (sem índice), com `a`
+parâmetro do proc, entra na prova — era avisado como não
+conferido. No corpo, `v` é o elemento corrente: a faixa
+esquemática escrita no `requires`/`assume`
+(`a[i] >= 0 and a[i] <= 1000`, com `i` nome esquemático)
+vale para `v`, do mesmo jeito que no enumerado da fatia 11
+ela vale via `v == a[i]` — inclusive `assume` dentro do
+loop e a faixa esquemática valendo para o `v` do enumerado
+quando o nome escrito não é o índice dele. **Sem faixa
+escrita, a obrigação de overflow de `v + 1` é gerada e
+refuta com contraexemplo**, igual ao enumerado: não é aviso.
+Elemento específico não é faixa de todos: `a[0] <= 1000`,
+`a[j] <= 1000` com `j` parâmetro e guarda de `if` sobre
+`a[i]` não transferem para `v`.
+
+O escopo é o mesmo do `for` de intervalo/enumerado:
+sombreamento renomeado (`requires` do parâmetro `v` não vale
+para o elemento e volta a valer depois), fato de dentro não
+vaza e o caminho de zero voltas é conferido no `ensures`.
+Atribuir a `v` apaga a faixa dele — e `assume` depois de
+atribuir não a restabelece, porque `v` não é mais o elemento
+de `a`; faixa citando variável (ou o próprio vetor)
+atribuída no corpo segue a regra da fatia 12 e não vale nem
+na primeira linha, porque não valeria na volta seguinte.
+Combina com `if`/`for`/`while` em qualquer sentido na mesma
+pilha das fatias 10/12, e a manutenção de invariante de
+`while` que contém o `for` elemento continua por
+caminho/havoc: `total += v` dentro dele não mantém teto
+nenhum provável e refuta, como deve — acumulação provada
+continua sendo a do invariante por volta (fatia 5), com o
+`for` elemento enxergando o invariante junto da faixa.
+
+Continua avisado (NÃO CONFERIDO, exit 3): `for` elemento
+sobre não-parâmetro (local — inclusive local sombreando o
+parâmetro —, tabela ou expressão como `a[0 .. 1]`) e
+desestruturação de tupla (`for (lo, hi) in faixas:` e
+`for i, (lo, hi) in faixas:`).
+
+Resultado medido: `examples/fatia13_for_elemento.nim`
+**9/9 provadas, 0 não conferidos, exit 0** (faixa no
+`requires`, elemento dentro de elemento, faixa no `assume`
+e elemento dentro de `while` com invariante de acumulador).
+Suíte com **374 checks** verdes (292 das fatias 1-12 + 82
+novos, Nim 2.4.4), contagens dos exemplos anteriores
+intactas.
+
 ## Como rodar
 
 ```sh
@@ -269,6 +439,11 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia8_chamada_com_faixa.nim  # 5 provadas, exit 0
 ./drnim_nim examples/fatia9_fjliteral_original.nim  # 4 refutadas, exit 1
 ./drnim_nim examples/fatia9_fjliteral_contrato.nim  # 8 provadas, exit 0
+./drnim_nim examples/fatia10_aninhado.nim      # 8 provadas, exit 0
+./drnim_nim examples/fatia11_montadora_original.nim  # 9 refutadas, exit 1
+./drnim_nim examples/fatia11_montadora_contrato.nim  # 13 provadas, exit 0
+./drnim_nim examples/fatia12_while_aninhado.nim      # 22 provadas, exit 0
+./drnim_nim examples/fatia13_for_elemento.nim        # 9 provadas, exit 0
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -277,18 +452,28 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-9)
+## Formato aceito (subset das fatias 1-13)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
   é conferido no retorno (`result = expr` ou `return expr`) e vale pra
   quem chama, inclusive aninhado (`fac(g())`) e via variável
   (`let x = g()`).
-- Corpo com `for i in 0 ..< x.len:` (ou `..`), `while cond:` com
-  `{.invariant: expressão.}` na primeira linha do bloco, `if/elif/else`
-  de um nível (else com a condição negada; `ensures` conferido por
-  caminho; guarda com `return` no topo do proc deixa a negação
-  valendo depois; acesso na condição também gera obrigação),
+- Corpo com `for i in 0 ..< x.len:` (ou `..`), `for i, v in x:`
+  enumerado com `x` parâmetro do proc (`0 <= i < x.len` e
+  `v == x[i]` no corpo), `for v in x:` só elemento com `x`
+  parâmetro do proc (a faixa esquemática de elemento do
+  `requires`/`assume` vale para `v` no corpo; sem faixa, o
+  overflow de `v + 1` refuta como no enumerado), `while cond:` com
+  `{.invariant: expressão.}` na primeira linha do bloco (ou na
+  linha do `while`), `if/elif/else` aninhável com `for` e
+  `while` em qualquer combinação — `while` dentro de `while`,
+  `if`/`for` dentro de `while` enxergam condição/invariante do
+  loop de fora (else com a condição negada; `ensures` conferido
+  por caminho; guarda com `return` deixa a negação valendo no
+  resto do ramo/volta; acesso na condição também gera
+  obrigação; manutenção do invariante por caminho, um por ramo
+  do corpo),
   acessos `x[expr]`, atribuições simples (`let/var x = expr`,
   `inc/dec x`, `x += expr`, `x -= expr` — acumulação e incremento
   geram obrigação de overflow) e chamadas a procs com contrato.
@@ -300,7 +485,10 @@ o `z3` do PATH; troque com
   tamanhos são assumidos entre `0` e `high(int)`.
 - Faixa de elemento no `requires` (`a[i] >= ... and a[i] <= ...`) e
   `{.assume: expressão.}` em linha própria dentro do corpo: valem
-  como fato e ligam a prova de overflow dos acessos mencionados.
+  como fato e ligam a prova de overflow dos acessos mencionados;
+  com `i` nome esquemático (não parâmetro nem variável ligada),
+  a faixa também vale para o elemento corrente `v` do
+  `for v in a:`/`for i, v in a:`.
 
 ## Limites honestos
 
@@ -324,19 +512,28 @@ o `z3` do PATH; troque com
   a conta é avisada. A faixa vale pro acesso exato escrito (`a[i]`
   não cobre `a[j]`). Divisão é só `div`/`mod` de inteiro (o `/` de
   float fica fora).
-- `if/else` só um nível, sem aninhar e com no máximo um `elif` com
-  atribuição a `result`; `while` dentro de `while` e
-  `break/continue` ainda não entram. Atribuição dentro do `while` não
-  vira fato pras voltas seguintes — só o invariante carrega informação
-  de uma volta pra outra, que é o desenho certo, mas exige escrever o
-  invariante completo.
+- `break/continue` ainda não entram (avisados, exit 3). No máximo
+  um `elif` com atribuição a `result` por `if`. Atribuição dentro
+  do `while` não vira fato pras voltas seguintes — só o
+  invariante carrega informação de uma volta pra outra, que é o
+  desenho certo, mas exige escrever o invariante completo; fato
+  de fora sobre variável atribuída no loop também não volta
+  depois dele, salvo o que o invariante restabelece. Invariante
+  só é lido no corpo direto do `while` (dentro de `if`/`for` é
+  avisado). Corpo de `while` com muitos ramos (mais de 32
+  caminhos de manutenção) colapsa num caminho com valor
+  desconhecido pra tudo que o corpo muda: pode refutar
+  manutenção verdadeira, nunca prova falsa. Escrita em `result`
+  dentro de `for`, e `inc result`/`result += ...` dentro de
+  `while`, invalidam o valor de antes e o `ensures` refuta em
+  vez de provar errado (conservador).
 - Contrato fraco prova pouco: se a regra escrita estiver errada, a prova
   garante a regra errada. Quem revisa a regra continua sendo gente.
 - Depende do binário do Z3 instalado fora do projeto.
 
 ## Próximas fatias (na ordem)
 
-1. `if/else` aninhado e `while` dentro de `while` com contexto do
-   bloco de fora — hoje avisados como não conferidos.
-2. Aplicar num trecho real da montadora (PoE2), no molde das
-   fatias 7 e 9.
+1. Enumerado/elemento com desestruturação de tupla
+   (`for (lo, hi) in faixas:`) — hoje avisado como não conferido.
+2. `break/continue` dentro de `while`/`for` com contexto —
+   hoje avisados como não conferidos.
