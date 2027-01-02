@@ -3156,15 +3156,17 @@ type UncheckedDiagnostic* = object
   explanation*: string  # explicação curta, sem recomendação
   unchecked*: string    # item original de uncheckedParts, intacto
 
-proc diagnosticFor(src, item: string): UncheckedDiagnostic =
+proc diagnosticFor(builtinLiteralSafe: bool, item: string): UncheckedDiagnostic =
   result.unchecked = item
   let motivo = block:
     let colon = item.find(": ")
-    if colon >= 0: item[colon + 2..^1] else: item
+    let full = if colon >= 0: item[colon + 2..^1] else: item
+    let excerpt = full.find(" — ")
+    if excerpt >= 0: full[0..<excerpt] else: full
   template setDiag(c, e: string) =
     result.code = c; result.explanation = e; return
   if motivo.startsWith("local literal "):
-    if not literalBuiltinScopeSafe(src):
+    if not builtinLiteralSafe:
       setDiag("origem-ambigua",
         "o módulo tem import, declaração de topo ou nome que pode " &
         "sombrear tipo/operador do literal; o verificador textual " &
@@ -3176,8 +3178,8 @@ proc diagnosticFor(src, item: string): UncheckedDiagnostic =
      motivo.startsWith("tipo de retorno") or
      motivo.startsWith("tipo declarado"):
     setDiag("tipo-fora-do-subset",
-      "só int, seq[int], openArray[int] e array ordinal de int " &
-      "são modelados")
+      "o tipo indicado não faz parte dos tipos modelados " &
+      "nesta posição do subset")
   if motivo.startsWith("escrita em vetor/campo"):
     setDiag("mutacao-nao-modelada",
       "o verificador não modela memória nem escrita em elemento/campo")
@@ -3197,7 +3199,7 @@ proc diagnosticFor(src, item: string): UncheckedDiagnostic =
     setDiag("sem-faixa-de-elemento",
       "sem faixa do elemento escrita no requires/assume, o " &
       "overflow desse acesso não gera obrigação")
-  if "float" in motivo or motivo.startsWith("divisão com"):
+  if motivo.startsWith("número float") or motivo.startsWith("divisão com"):
     setDiag("float-fora-do-subset",
       "float não é modelado; inteiro conferido é div/mod")
   if motivo.startsWith("operador "):
@@ -3263,23 +3265,31 @@ proc diagnosticFor(src, item: string): UncheckedDiagnostic =
     "o item ficou fora da prova e a causa exata não é " &
     "distinguida pelo diagnóstico")
 
+proc classifyDiagnostics(src: string, items: seq[string]): seq[UncheckedDiagnostic] =
+  if items.len == 0: return
+  let builtinLiteralSafe = literalBuiltinScopeSafe(src)
+  for item in items:
+    result.add diagnosticFor(builtinLiteralSafe, item)
+
 proc uncheckedDiagnostics*(src: string): seq[UncheckedDiagnostic] =
   ## Diagnóstico opt-in: um item por aviso de uncheckedParts, na
   ## mesma ordem e com o texto original intacto em `unchecked`.
-  for item in uncheckedParts(src):
-    result.add diagnosticFor(src, item)
+  classifyDiagnostics(src, uncheckedParts(src))
 
-proc diagnosticGroups*(src: string):
+proc groupDiagnostics(items: seq[UncheckedDiagnostic]):
     seq[tuple[code: string, count: int]] =
-  ## Agrupamento por código de motivo, na ordem da primeira
-  ## ocorrência. Só para o modo opt-in; não é aviso novo.
-  for d in uncheckedDiagnostics(src):
+  for d in items:
     var found = false
     for g in result.mitems:
       if g.code == d.code:
         inc g.count; found = true; break
     if not found:
       result.add (d.code, 1)
+
+proc diagnosticGroups*(src: string):
+    seq[tuple[code: string, count: int]] =
+  ## Agrupamento pela primeira ocorrência, somente opt-in.
+  groupDiagnostics(uncheckedDiagnostics(src))
 
 # ---------- Z3 ----------
 
@@ -3360,9 +3370,10 @@ when isMainModule:
     # fatia 16: seção opt-in depois da saída padrão intacta;
     # mesmo exit code, nenhuma obrigação/aviso novo
     echo "diagnóstico (opt-in):"
-    for (code, count) in diagnosticGroups(src):
+    let diagnostics = classifyDiagnostics(src, unchecked)
+    for (code, count) in groupDiagnostics(diagnostics):
       echo "  ", code, ": ", count
-    for d in uncheckedDiagnostics(src):
+    for d in diagnostics:
       echo "  [", d.code, "] ", d.unchecked, " | ", d.explanation
   # 0 = provado inteiro; 1 = refutado; 3 = obrigações ok mas sobrou
   # parte fora do subset sem conferir (fatia 6: nunca sucesso mudo)
