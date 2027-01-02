@@ -1,4 +1,4 @@
-## Testes das fatias 1-9 do drnim-nim.
+## Testes das fatias 1-13 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -416,11 +416,13 @@ type Ponto = object
       "type/object de topo avisado")
 check(warnsAbout("""
 proc usa(a: openArray[int]) =
-  for x in a:
+  for x in b:
     echo x
 """, "fora do formato conferido"),
-      "for x in a avisado")
-check(warnsAbout("""
+      "for x in b (nao-parametro) avisado")
+# fatia 10: if dentro de if entrou no subset (contexto em pilha);
+# fatia 12: if/for/while dentro de while tambem entrou
+check(not warnsAbout("""
 proc usa(n: int): int =
   if n > 0:
     if n > 1:
@@ -430,7 +432,15 @@ proc usa(n: int): int =
   else:
     result = 0
 """, "aninhado"),
-      "if aninhado avisado")
+      "if dentro de if sem aviso (fatia 10)")
+check(not warnsAbout("""
+proc usa(n: int): int =
+  while n > 0:
+    if n > 1:
+      result = 2
+  result = n
+""", "dentro de `while`"),
+      "if dentro de while sem aviso (fatia 12)")
 check(warnsAbout("""
 proc usa(a: openArray[int]) =
   a[0] = 1
@@ -834,4 +844,972 @@ proc limites(): int {.ensures: result > 0.} =
       return i
 """, [true, true], "return usa limites externos e preserva caminho vazio")
 
+# 13) Fatia 10: contexto aninhado em pilha. If dentro de if e
+# for dentro de for enxergam condicao/limite do bloco de fora;
+# atribuir apaga o fato de contexto; ensures so dispensa o
+# caminho do fim com if/else externo fora de loop. O escopo de
+# for do PR #4 (acima) continua valendo junto.
+let f10 = obligations(readFile("examples/fatia10_aninhado.nim"))
+check(f10.len == 8, "fatia10 exemplo gera 8 obrigacoes")
+var f10Provadas = 0
+for ob in f10:
+  if checkWithZ3(ob, z3).proved: inc f10Provadas
+check(f10Provadas == 8, "fatia10: 8/8 provadas (contexto aninhado)")
+check(uncheckedParts(readFile("examples/fatia10_aninhado.nim")).len == 0,
+      "fatia10: sem nao-conferido")
+
+# guarda nao vale depois de atribuir na variavel guardada
+let invalida = obligations("""
+proc le(a: openArray[int], i: int): int {.requires: a.len <= 1000.} =
+  result = 0
+  if i >= 0:
+    if i < a.len:
+      i = 9999
+      result = a[i]
+""")
+check(invalida.len == 1 and not checkWithZ3(invalida[0], z3).proved,
+      "atribuir apaga a guarda: a[i] depois de i = 9999 refuta")
+
+# if/else de dentro cobrindo nao dispensa o caminho do fim do de fora
+let cobertura = obligations("""
+proc usa(a: openArray[int], i: int): int {.ensures: result >= 0.} =
+  result = -1
+  if i >= 0:
+    if i < a.len:
+      result = 1
+    else:
+      result = 2
+""")
+var coberturaRefutouFim = false
+for ob in cobertura:
+  let (ok, _) = checkWithZ3(ob, z3)
+  if not ok and "caminho fim" in ob.desc: coberturaRefutouFim = true
+check(cobertura.len == 3 and coberturaRefutouFim,
+      "cobertura interna nao esconde o caminho do fim (result = -1)")
+
+# if/else dentro de for nao dispensa o caminho de zero voltas
+let zeroVoltas = obligations("""
+proc usa(a: openArray[int]): int {.ensures: result >= 0.} =
+  result = -1
+  for i in 0 ..< a.len:
+    if i > 0:
+      result = 1
+    else:
+      result = 2
+""")
+check(zeroVoltas.len == 1 and
+      not checkWithZ3(zeroVoltas[0], z3).proved,
+      "if/else em for: caminho de zero voltas conferido e refuta")
+
+# 14) Fatia 11: terceiro trecho real (arquivo de celulas da
+# montadora PoE2, arquivo[idxCelula(gi, pi, fi)]). Sem
+# contrato nada prova; com o contrato implicito escrito
+# (arquivo com grupos*3*4 posicoes, gi/pi dentro da faixa,
+# fi vindo do ensures do faixaDe) prova inteiro, inclusive
+# o segundo chamador com loops enumerados. Buracos fechados:
+# `for i, v in a:` enumerado sobre parametro entra na prova
+# (i indice garantido, v == a[i]) e o requires de quem tem
+# requires+ensures passou a ser cobrado de quem chama.
+let montOrig = obligations(
+  readFile("examples/fatia11_montadora_original.nim"))
+check(montOrig.len == 9,
+      "fatia11 montadora original gera 9 obrigacoes")
+var montOrigProvadas = 0
+for ob in montOrig:
+  if checkWithZ3(ob, z3).proved: inc montOrigProvadas
+check(montOrigProvadas == 0,
+      "fatia11 montadora original: 0/9 provadas")
+check(uncheckedParts(
+        readFile("examples/fatia11_montadora_original.nim")).len == 0,
+      "montadora original: sem nao-conferido")
+
+let montContrato = obligations(
+  readFile("examples/fatia11_montadora_contrato.nim"))
+check(montContrato.len == 13,
+      "fatia11 montadora com contrato gera 13 obrigacoes")
+var montContratoProvadas = 0
+for ob in montContrato:
+  if checkWithZ3(ob, z3).proved: inc montContratoProvadas
+check(montContratoProvadas == 13,
+      "fatia11 montadora com contrato: 13/13 provadas")
+check(uncheckedParts(
+        readFile("examples/fatia11_montadora_contrato.nim")).len == 0,
+      "montadora com contrato: sem nao-conferido")
+
+# enumerado: indice garantido e elemento igual a a[i]
+checkFor("""
+proc le(a: openArray[int]): int =
+  for i, v in a:
+    if v == a[i]:
+      result = 1
+    else:
+      result = 0
+""", [true], "enumerado: v == a[i] com indice garantido")
+
+# enumerado sombreando parametro: requires do parametro nao
+# vale pro indice do loop, e volta a valer depois dele
+checkFor("""
+proc parametro(i: int, a: openArray[int]) {.requires: i > 0.} =
+  for i, v in a:
+    discard 10 div i
+  discard 10 div i
+""", [false, true], "enumerado sombreia parametro e restaura")
+
+# atribuir ao indice enumerado apaga o limite, como no for
+# de intervalo
+checkFor("""
+proc le(a: openArray[int]): int {.requires: a.len <= 1000.} =
+  for i, v in a:
+    i = 9999
+    result = a[i]
+""", [false], "atribuir ao indice enumerado apaga o limite")
+
+# requires de quem tem requires+ensures e cobrado de quem
+# chama (antes a substituicao do ensures escondia a chamada
+# e o contrato nunca era conferido)
+let contratoEnsures = obligations("""
+proc faixa(limiares: openArray[int]): int {.requires: limiares.len == 4, ensures: result >= 0.} =
+  result = 0
+proc usa(limiares: openArray[int]): int =
+  let fi = faixa(limiares)
+  result = fi
+""")
+check(contratoEnsures.len == 2,
+      "contrato com ensures gera obrigacao de contrato")
+var contratoRefutou = false
+for ob in contratoEnsures:
+  if "contrato de faixa" in ob.desc and
+     not checkWithZ3(ob, z3).proved:
+    contratoRefutou = true
+check(contratoRefutou,
+      "quem chama sem garantir o requires refuta")
+
+# enumerado fora do subset continua avisado: sobre nome que
+# nao e parametro do proc e com desestruturacao de tupla
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for i, v in b:
+    result = v
+""").len == 1, "enumerado sobre nao-parametro avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for i, (lo, hi) in a:
+    result = i
+""").len >= 1, "enumerado com tupla avisado")
+
+# 15) Fatia 12: contexto dentro de while. While dentro de
+# while, if dentro de while e for dentro de while conferem
+# enxergando condicao/invariante do loop de fora, limite do
+# for e condicao do if. Fato sobre variavel atribuida dentro
+# do loop nao vale na volta seguinte nem depois do loop,
+# salvo o que o invariante restabelece; manutencao do
+# invariante e por caminho (if gera caminho por ramo, loop
+# interno vira havoc + invariante dele).
+let f12 = obligations(readFile("examples/fatia12_while_aninhado.nim"))
+check(f12.len == 22, "fatia12 exemplo gera 22 obrigacoes")
+var f12Provadas = 0
+for ob in f12:
+  if checkWithZ3(ob, z3).proved: inc f12Provadas
+check(f12Provadas == 22, "fatia12: 22/22 provadas (while aninhado)")
+check(uncheckedParts(
+        readFile("examples/fatia12_while_aninhado.nim")).len == 0,
+      "fatia12: sem nao-conferido")
+
+# while dentro de while: indice de fora usa condicao e
+# invariante do while externo, indice de dentro usa os dele
+checkFor("""
+proc somaMatrizWhile(a, b: openArray[int]) {.requires: a.len <= 10000 and b.len <= 10000 and a[i] >= 0 and a[i] <= 1000 and b[j] >= 0 and b[j] <= 1000.} =
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    var j = 0
+    while j < b.len:
+      {.invariant: j >= 0 and j <= b.len.}
+      echo a[i] + b[j]
+      inc j
+    inc i
+""", [true, true, true, true, true, true, true, true, true],
+  "while dentro de while com invariante dos dois")
+
+# if dentro de while: condicao do if + invariante do while;
+# manutencao gera um caminho por ramo (2 obrigacoes)
+checkFor("""
+proc proximo(a: openArray[int]) {.requires: a.len <= 10000.} =
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    if i + 1 < a.len:
+      echo a[i + 1]
+    inc i
+""", [true, true, true, true, true, true, true],
+  "if dentro de while usa condicao do while e do if")
+
+# for dentro de while: limite do for + invariante do while
+checkFor("""
+proc somaLinhas(a, b: openArray[int]) {.requires: a.len <= 10000 and b.len <= 10000 and a[i] >= 0 and a[i] <= 1000 and b[j] >= 0 and b[j] <= 1000.} =
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    for j in 0 ..< b.len:
+      echo a[i] + b[j]
+    inc i
+""", [true, true, true, true, true, true],
+  "for dentro de while usa limite do for e invariante")
+
+# errado dentro de while aninhado refuta com contraexemplo:
+# j anda em b, mas o acesso e em a (sem garantia de mesmo
+# tamanho, a[j] pode passar do fim)
+checkFor("""
+proc errado(a, b: openArray[int]) {.requires: a.len <= 10000 and b.len <= 10000.} =
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    var j = 0
+    while j < b.len:
+      {.invariant: j >= 0 and j <= b.len.}
+      echo a[j]
+      inc j
+    inc i
+""", [true, true, true, true, false, true, true],
+  "a[j] dentro de while aninhado refuta")
+
+# variavel do contexto de fora atribuida dentro do loop: a
+# guarda do if nao vale na volta seguinte nem depois do loop
+checkFor("""
+proc vazamento(a: openArray[int], i: int): int {.requires: a.len <= 1000.} =
+  if i >= 0 and i < a.len:
+    var j = 0
+    while j < 2:
+      {.invariant: j >= 0 and j <= 2.}
+      result = a[i]
+      i = 9999
+      inc j
+    result = a[i]
+""", [true, true, false, true, false],
+  "guarda sobre i nao vaza pra volta seguinte nem pra depois")
+
+# idem com fato vindo do requires: pedaco sobre i cai quando
+# i e atribuido dentro do loop (faixa de elemento fica)
+checkFor("""
+proc vazamentoReq(a: openArray[int], i: int): int {.requires: i >= 0 and i < a.len and a.len <= 1000.} =
+  var j = 0
+  while j < 2:
+    {.invariant: j >= 0 and j <= 2.}
+    result = a[i]
+    i = 9999
+    inc j
+  result = a[i]
+""", [true, true, false, true, false],
+  "requires sobre i nao vaza pra volta seguinte nem pra depois")
+
+# invariante restabelece: i e atribuido no loop, mas o
+# invariante provado (i < a.len) vale depois dele
+checkFor("""
+proc restabelece(a: openArray[int]): int {.requires: a.len >= 1 and a.len <= 1000.} =
+  var i = 0
+  while i + 1 < a.len:
+    {.invariant: i >= 0 and i < a.len.}
+    result = a[i]
+    inc i
+  result = a[i]
+""", [true, true, true, true, true, true],
+  "invariante restabelece i < a.len depois do loop")
+
+# manutencao por caminho: atribuicao condicional misturada
+# com incondicional nao prova invariante falso (composto em
+# bloco plano, x = 1 e y = 1 provaria x == y; no caminho sem
+# o if, x = 0 e y = 1 quebra)
+checkFor("""
+proc condicional(n: int) {.requires: n >= 0 and n <= 1000.} =
+  var x = 0
+  var y = 0
+  var i = 0
+  while i < n:
+    {.invariant: x == y and i >= 0 and i <= n.}
+    if i > 0:
+      x = 1
+    y = 1
+    inc i
+""", [true, true, false, true],
+  "manutencao por caminho refuta invariante que o if quebra")
+
+# loop interno nao e uma volta so: invariante de fora
+# dizendo j <= 1 refuta na manutencao, porque o while de
+# dentro pode incrementar j ate a.len (havoc + invariante
+# dele, nao j = 0 + 1 composto)
+checkFor("""
+proc interno(a: openArray[int]) {.requires: a.len <= 1000.} =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len and j <= 1.}
+    j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      inc j
+    inc i
+""", [true, false, true, true, true, true],
+  "while interno nao conta como uma volta na manutencao")
+
+# guarda com return dentro do while vale no resto da volta
+# (a[i + 1] prova), mas nao depois do loop (a[i] refuta)
+checkFor("""
+proc guarda(a: openArray[int]): int {.requires: a.len <= 1000.} =
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    if i + 1 >= a.len:
+      return 0
+    result = a[i + 1]
+    inc i
+  result = a[i]
+""", [true, true, true, true, true, true, false],
+  "guarda dentro do while vale na volta, nao depois")
+
+# result atribuido dentro do while vira caminho de ensures
+# e o valor de antes cobre o caminho de zero voltas
+checkFor("""
+proc ultimo(a: openArray[int]): int {.requires: a.len >= 1 and a.len <= 1000 and a[i] >= 0 and a[i] <= 1000, ensures: result >= 0 and result <= 1000.} =
+  result = 0
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    result = a[i]
+    inc i
+""", [true, true, true, true, true, true],
+  "ensures com result atribuido no while e zero voltas")
+
+# result em if/else dentro do while: cada ramo vira caminho
+# de ensures com o contexto da volta, zero voltas usa o
+# valor de antes
+checkFor("""
+proc sinal(a: openArray[int]): int {.requires: a.len <= 1000, ensures: result >= -1 and result <= 1.} =
+  result = 0
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    if a[i] >= 0:
+      result = 1
+    else:
+      result = -1
+    inc i
+""", [true, true, true, true, true, true, true, true],
+  "ensures com result em if/else dentro do while")
+
+# inc result dentro do while nao e caminho registrado: o
+# ensures nao prova com o valor de antes (e o overflow do
+# inc tambem nao prova sem faixa de result)
+checkFor("""
+proc conta(n: int): int {.requires: n >= 0 and n <= 1000, ensures: result == 0.} =
+  result = 0
+  var i = 0
+  while i < n:
+    {.invariant: i >= 0 and i <= n.}
+    inc result
+    inc i
+""", [true, true, false, true, false],
+  "inc result no while invalida o ensures do valor antigo")
+
+# avisos: aninhamento em while sem aviso; invariante fora do
+# corpo direto de um while continua avisado
+check(not warnsAbout("""
+proc usa(n: int): int =
+  var i = 0
+  while i < n:
+    {.invariant: i >= 0.}
+    var j = 0
+    while j < n:
+      {.invariant: j >= 0.}
+      inc j
+    inc i
+  result = i
+""", "dentro de `while`"),
+      "while dentro de while sem aviso (fatia 12)")
+check(not warnsAbout("""
+proc usa(a: openArray[int]): int =
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0.}
+    for j in 0 ..< a.len:
+      result = j
+    inc i
+""", "dentro de `while`"),
+      "for dentro de while sem aviso (fatia 12)")
+check(warnsAbout("""
+proc usa(n: int): int =
+  if n > 0:
+    {.invariant: n >= 0.}
+    result = n
+""", "fora do corpo direto"),
+      "invariant dentro de if avisado")
+
+
+# 16) Fatia 13: `for v in a:` so elemento, com `a` parametro
+# do proc, entra na prova. A faixa esquematica do
+# requires/assume (`a[i] >= 0 and a[i] <= 1000`) vale para o
+# elemento corrente `v`; sem faixa, a obrigacao de overflow
+# refuta com contraexemplo, como no enumerado (nao e aviso:
+# checkFor exige lista de nao-conferidos vazia). Escopo igual
+# ao for de intervalo/enumerado, e combinacao com
+# if/for/while na mesma pilha das fatias 10/12.
+let f13 = obligations(readFile("examples/fatia13_for_elemento.nim"))
+check(f13.len == 9, "fatia13 exemplo gera 9 obrigacoes")
+var f13Provadas = 0
+for ob in f13:
+  if checkWithZ3(ob, z3).proved: inc f13Provadas
+check(f13Provadas == 9, "fatia13: 9/9 provadas (for elemento)")
+check(uncheckedParts(
+        readFile("examples/fatia13_for_elemento.nim")).len == 0,
+      "fatia13: sem nao-conferido")
+
+# faixa no requires vale para v
+checkFor("""
+proc comFaixa(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000.} =
+  for v in a:
+    echo v + 1
+""", [true], "for elemento: faixa do requires prova v + 1")
+
+# sem faixa escrita refuta (como no enumerado), sem aviso
+checkFor("""
+proc semFaixa(a: openArray[int]) =
+  for v in a:
+    echo v + 1
+""", [false], "for elemento sem faixa: v + 1 refuta")
+
+# faixa no assume dentro do loop e antes dele tambem vale
+checkFor("""
+proc comAssume(a: openArray[int]) =
+  for v in a:
+    {.assume: a[k] >= 0 and a[k] <= 1000.}
+    echo v + 1
+""", [true], "for elemento: faixa do assume dentro prova")
+checkFor("""
+proc assumeAntes(a: openArray[int]) =
+  {.assume: a[k] >= 0 and a[k] <= 1000.}
+  for v in a:
+    echo v + 1
+""", [true], "for elemento: faixa do assume antes prova")
+
+# pela mesma leitura, assume esquematico vale para o v do
+# enumerado quando o nome nao e o indice do loop
+checkFor("""
+proc assumeEnum(a: openArray[int]) =
+  for i, v in a:
+    {.assume: a[k] >= 0 and a[k] <= 1000.}
+    echo v + 1
+""", [true], "enumerado: faixa do assume esquematico prova")
+
+# atribuir a v apaga a faixa dele
+checkFor("""
+proc atribui(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000.} =
+  for v in a:
+    echo v + 1
+    v = 9223372036854775807
+    echo v + 1
+""", [true, false], "atribuir a v apaga a faixa do elemento")
+
+# assume depois de atribuir a v nao restabelece a faixa
+# (v nao e mais o elemento de a)
+checkFor("""
+proc assumeDepois(a: openArray[int]) =
+  for v in a:
+    v = 9223372036854775807
+    {.assume: a[k] >= 0 and a[k] <= 1000.}
+    echo v + 1
+""", [false], "assume apos atribuir a v nao prova")
+
+# sombreamento: requires do parametro v nao vale para o
+# elemento, e volta a valer depois do loop
+checkFor("""
+proc sombra(v: int, a: openArray[int]) {.requires: v > 0 and a[i] >= 0 and a[i] <= 1000.} =
+  for v in a:
+    discard 10 div v
+  discard 10 div v
+""", [false, true], "for elemento sombreia parametro e restaura")
+
+# fato de dentro nao vaza: d = 1 dentro do loop nao vale
+# depois (pode ter rodado zero vezes)
+checkFor("""
+proc vazamento(a: openArray[int]) =
+  var d = 0
+  for v in a:
+    d = 1
+  discard 10 div d
+""", [false], "fato de dentro do for elemento nao vaza")
+
+# zero voltas conferido: ensures nao usa fato do corpo
+checkFor("""
+proc zeroVoltas(a: openArray[int]): int {.requires: a[i] >= 0 and a[i] <= 1000, ensures: result >= 0.} =
+  result = -1
+  for v in a:
+    result = v
+""", [false], "ensures com zero voltas do for elemento refuta")
+
+# elemento especifico nao e faixa de todos: a[0] e a[j] com
+# j parametro nao transferem para v
+checkFor("""
+proc especifico(a: openArray[int], j: int) {.requires: a[0] <= 1000 and a[j] <= 1000.} =
+  for v in a:
+    echo v + 1
+""", [false], "a[0]/a[j] especifico nao vira faixa de v")
+
+# guarda de if sobre a[i] especifico tambem nao transfere
+checkFor("""
+proc guarda(a: openArray[int], i: int) {.requires: i >= 0 and i < a.len.} =
+  if a[i] > 1000:
+    return
+  for v in a:
+    echo v + 1
+""", [true, false], "guarda sobre a[i] nao vira faixa de v")
+
+# combinacoes: elemento dentro de if (contexto do if junto
+# da faixa) e if dentro do elemento (condicao sobre v)
+checkFor("""
+proc dentroIf(a: openArray[int], n: int) {.requires: n <= 1000 and a[i] >= 0 and a[i] <= 1000.} =
+  if n > 0:
+    for v in a:
+      echo v + n
+""", [true], "for elemento dentro de if enxerga contexto")
+checkFor("""
+proc ifDentro(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000.} =
+  for v in a:
+    if v > 0:
+      discard 10 div v
+""", [true], "if dentro de for elemento usa condicao sobre v")
+
+# combinacoes com for de intervalo e enumerado, nos dois
+# sentidos, e elemento dentro de elemento
+checkFor("""
+proc dentroFor(a, b: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000 and b[j] >= 0 and b[j] <= 1000.} =
+  for j in 0 ..< b.len:
+    for v in a:
+      echo v + b[j]
+""", [true, true], "for elemento dentro de for de intervalo")
+checkFor("""
+proc forDentro(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000 and a[j] >= 0 and a[j] <= 1000.} =
+  for v in a:
+    for j in 0 ..< a.len:
+      echo v + a[j]
+""", [true, true], "for de intervalo dentro de for elemento")
+checkFor("""
+proc elemElem(a, b: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000 and b[j] >= 0 and b[j] <= 1000.} =
+  for v in a:
+    for w in b:
+      echo v + w
+""", [true], "for elemento dentro de for elemento")
+checkFor("""
+proc enumDentro(a, b: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000 and b[j] >= 0 and b[j] <= 1000.} =
+  for v in a:
+    for j, w in b:
+      echo v + w
+""", [true], "enumerado dentro de for elemento")
+checkFor("""
+proc dentroEnum(a, b: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000 and b[j] >= 0 and b[j] <= 1000.} =
+  for i, v in a:
+    for w in b:
+      echo v + w
+""", [true], "for elemento dentro de enumerado")
+
+# combinacoes com while: elemento dentro de while (invariante
+# e faixa juntos) e while dentro do elemento
+checkFor("""
+proc dentroWhile(a: openArray[int], n: int) {.requires: n >= 0 and n <= 1000 and a[i] >= 0 and a[i] <= 1000.} =
+  var i = 0
+  while i < n:
+    {.invariant: i >= 0 and i <= n.}
+    for v in a:
+      echo v + 1
+    inc i
+""", [true, true, true, true],
+  "for elemento dentro de while enxerga invariante")
+checkFor("""
+proc whileDentro(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000 and a[j] >= 0 and a[j] <= 1000.} =
+  for v in a:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      echo v + a[j]
+      inc j
+""", [true, true, true, true, true],
+  "while dentro de for elemento enxerga faixa de v")
+
+# acumulacao com invariante: invariante limita total, faixa
+# limita v, e a soma dentro do for elemento prova
+checkFor("""
+proc acumulaInvariante(a: openArray[int]) {.requires: a.len <= 10000 and a[i] >= 0 and a[i] <= 1000.} =
+  var total = 0
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len and total >= 0 and total <= i * 1000.}
+    for v in a:
+      echo total + v
+    total += a[i]
+    inc i
+""", [true, true, true, true, true, true],
+  "acumulacao com invariante e for elemento dentro")
+
+# manutencao do invariante com for elemento dentro continua
+# por havoc: total += v no loop interno nao mantem teto
+# nenhum provavel, e o invariante sobre total nao vale
+# dentro do loop que muda total (overflow tambem refuta)
+checkFor("""
+proc maintRefuta(a: openArray[int], n: int) {.requires: n >= 0 and n <= 1000 and a[i] >= 0 and a[i] <= 1000.} =
+  var total = 0
+  var i = 0
+  while i < n:
+    {.invariant: i >= 0 and i <= n and total >= 0 and total <= 10000.}
+    for v in a:
+      total += v
+    inc i
+""", [true, false, false, true],
+  "manutencao com for elemento dentro refuta por havoc")
+
+# acumulacao no for elemento sem invariante nao prova: o
+# total de antes do loop nao descreve as voltas seguintes
+checkFor("""
+proc acumulaSem(a: openArray[int]) {.requires: a.len <= 10000 and a[i] >= 0 and a[i] <= 1000.} =
+  var total = 0
+  for v in a:
+    total += v
+""", [false], "total += v sem invariante refuta")
+
+# fato de fora sobre variavel mudada no corpo segue a regra
+# da fatia 12: faixa citando n (ou o proprio vetor) atribuido
+# no corpo nao vale nem na primeira linha do corpo, porque
+# nao vale na volta seguinte
+checkFor("""
+proc mudaN(a: openArray[int], n: int) {.requires: a[i] >= 0 and a[i] <= n and n <= 1000.} =
+  for v in a:
+    echo v + 1
+    n = 9223372036854775807
+    echo v + 1
+""", [false, false], "faixa citando n mudado no corpo nao vale")
+checkFor("""
+proc mudaVetor(a, b: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000.} =
+  for v in a:
+    echo v + 1
+    a = b
+    echo v + 1
+""", [false, false], "vetor mudado no corpo apaga a faixa")
+
+# fora do subset continua avisado: nao-parametro (local,
+# nome desconhecido, expressao), desestruturacao de tupla e
+# local sombreando o parametro
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  var b = a
+  for v in b:
+    result = v
+""").len == 1, "for elemento sobre local avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for v in b:
+    result = v
+""").len == 1, "for elemento sobre nao-parametro avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for v in a[0 .. 1]:
+    result = v
+""").len == 1, "for elemento sobre expressao avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (lo, hi) in a:
+    result = lo
+""").len >= 1, "for elemento com tupla avisado")
+let sombraLocal = """
+proc le(a: openArray[int]) {.requires: a[i] >= 0 and a[i] <= 1000.} =
+  var a = 1
+  for v in a:
+    echo v + 1
+"""
+check(uncheckedParts(sombraLocal).len == 1 and
+      not checkWithZ3(obligations(sombraLocal)[0], z3).proved,
+      "local sombreando parametro: avisado e nao prova")
+
+# PR #6 regressao: caminhos dentro de loop possivelmente vazio
+# nao garantem retorno/atribuicao em if externo. checkFor exige
+# cobertura completa e modelo real de Z3 no caminho refutado.
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    for j in 0 ..< a.len:
+      return 1
+  else:
+    return 1
+""", [true, true, false], "retorno em for possivelmente vazio nao cobre if externo")
+
+checkFor("""
+proc f(a, b: openArray[int], i: int): int {.requires: i < b.len.} =
+  if i < 0:
+    for j in 0 ..< a.len:
+      return 1
+  result = b[i]
+""", [false], "retorno em for possivelmente vazio nao vaza guarda externa")
+
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      return 1
+  else:
+    return 1
+""", [true, true, true, false], "retorno em while possivelmente vazio nao cobre if externo")
+
+checkFor("""
+proc f(a, b: openArray[int], i: int): int {.requires: i < b.len.} =
+  if i < 0:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      return 1
+  result = b[i]
+""", [true, false], "retorno em while possivelmente vazio nao vaza guarda externa")
+
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      {.invariant: j >= 0 and j <= a.len.}
+      result = 1
+      inc j
+  else:
+    result = 1
+""", [true, true, true, true, true, false], "atribuicao em while possivelmente vazio nao cobre if externo")
+
+checkFor("""
+proc f(a: openArray[int], i: int): int {.requires: i < a.len.} =
+  for j in 0 ..< 1:
+    if i < 0:
+      return 1
+    result = a[i]
+""", [true], "if dentro de for mantem guarda apos retorno direto")
+
+# Oraculos de execucao Nim: mesmos corpos, sem pragmas do verificador.
+proc runtimeForReturnZero(a: openArray[int], t: int): int =
+  result = -1
+  if t == 0:
+    for j in 0 ..< a.len:
+      return 1
+  else:
+    return 1
+
+proc runtimeWhileReturnZero(a: openArray[int], t: int): int =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      return 1
+  else:
+    return 1
+
+proc runtimeWhileAssignZero(a: openArray[int], t: int): int =
+  result = -1
+  if t == 0:
+    var j = 0
+    while j < a.len:
+      result = 1
+      inc j
+  else:
+    result = 1
+
+proc runtimeForReturnGuard(a, b: openArray[int], i: int): int =
+  if i < 0:
+    for j in 0 ..< a.len:
+      return 1
+  result = b[i]
+
+proc runtimeWhileReturnGuard(a, b: openArray[int], i: int): int =
+  if i < 0:
+    var j = 0
+    while j < a.len:
+      return 1
+  result = b[i]
+
+proc runtimeNestedIfLoopGuard(a: openArray[int], i: int): int =
+  for j in 0 ..< 1:
+    if i < 0:
+      return 1
+    result = a[i]
+
+let emptyLoopFixture: seq[int] = @[]
+check(runtimeForReturnZero(emptyLoopFixture, 0) == -1,
+      "oraculo runtime: for vazio devolve -1")
+check(runtimeWhileReturnZero(emptyLoopFixture, 0) == -1,
+      "oraculo runtime: while vazio devolve -1")
+check(runtimeWhileAssignZero(emptyLoopFixture, 0) == -1,
+      "oraculo runtime: atribuicao em while vazio nao executa")
+var forGuardDefect = false
+try:
+  discard runtimeForReturnGuard(emptyLoopFixture, [0], -1)
+except IndexDefect:
+  forGuardDefect = true
+check(forGuardDefect, "oraculo runtime: indice negativo apos for vazio falha")
+var whileGuardDefect = false
+try:
+  discard runtimeWhileReturnGuard(emptyLoopFixture, [0], -1)
+except IndexDefect:
+  whileGuardDefect = true
+check(whileGuardDefect, "oraculo runtime: indice negativo apos while vazio falha")
+check(runtimeNestedIfLoopGuard(emptyLoopFixture, -1) == 1 and
+      runtimeNestedIfLoopGuard([9], 0) == 9,
+      "oraculo runtime: guarda direta em if dentro de loop continua valida")
+
+# Requires de chamadas irmas nao pode usar ensures da propria
+# chamada nem de uma irma: ambas podem violar o contrato.
+checkFor("""
+proc f(n: int): int {.requires: n > 0, ensures: n > 0 and result == 1.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0 and result == -1.} =
+  result = -1
+proc uses() =
+  let n = 0
+  let x = f(n) + g(n)
+  echo x
+""", [true, true, true, false, false], "chamadas irmas invalidas refutam com modelo")
+checkFor("""
+proc f(n: int): int {.requires: n > 0, ensures: n > 0 and result == 1.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0 and result == -1.} =
+  result = -1
+proc uses() =
+  let x = f(1) + g(-1)
+  echo x
+""", [true, true, true, true, true], "chamadas irmas validas continuam provadas")
+block:
+  let candidate = """
+proc f(n: int): int {.requires: n > 0, ensures: n > 0.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0.} =
+  result = -1
+proc uses() =
+  let x = f(0) + g(0)
+  echo x
+"""
+  let obs = obligations(candidate)
+  check(uncheckedParts(candidate).len == 0, "sem aviso espurio: f(0) + g(0)")
+  var rejected = 0
+  for ob in obs:
+    if "contrato de " in ob.desc and not checkWithZ3(ob, z3).proved:
+      inc rejected
+  check(rejected == 2, "requires constantes refutados: f(0) + g(0)")
+block:
+  let candidate = """
+proc f(n: int): int {.requires: n > 0, ensures: n > 0.} =
+  result = 1
+proc g(n: int): int {.requires: n < 0, ensures: n < 0.} =
+  result = -1
+proc uses() =
+  let x = g(0) + f(0)
+  echo x
+"""
+  let obs = obligations(candidate)
+  check(uncheckedParts(candidate).len == 0, "sem aviso espurio: g(0) + f(0)")
+  var rejected = 0
+  for ob in obs:
+    if "contrato de " in ob.desc and not checkWithZ3(ob, z3).proved:
+      inc rejected
+  check(rejected == 2, "requires constantes refutados: g(0) + f(0)")
+proc runtimeCallerF(n: int): int =
+  doAssert n > 0
+  result = 1
+proc runtimeCallerG(n: int): int =
+  doAssert n < 0
+  result = -1
+var runtimeBadCalls = 0
+try:
+  discard runtimeCallerF(0)
+except AssertionDefect:
+  inc runtimeBadCalls
+try:
+  discard runtimeCallerG(0)
+except AssertionDefect:
+  inc runtimeBadCalls
+check(runtimeBadCalls == 2 and runtimeCallerF(1) + runtimeCallerG(-1) == 0,
+      "oraculo runtime: duas precondicoes falsas e duas validas")
+checkFor("""
+proc inner(n: int): int {.requires: n > 0, ensures: result > 0.} =
+  result = 1
+proc outer(n: int): int {.requires: n > 0, ensures: result > 0.} =
+  result = 1
+proc uses() =
+  let x = outer(inner(2))
+  echo x
+""", [true, true, true, true], "chamada aninhada valida nao quebra substituicao")
+block:
+  let candidate = """
+proc inner(n: int): int {.requires: n > 0, ensures: n > 0 and result > 0.} =
+  result = 1
+proc outer(n: int): int {.requires: n > 0, ensures: result > 0.} =
+  result = 1
+proc uses() =
+  let x = outer(inner(0))
+  echo x
+"""
+  let obs = obligations(candidate)
+  var rejectedInner = false
+  for ob in obs:
+    if "contrato de inner" in ob.desc and not checkWithZ3(ob, z3).proved:
+      rejectedInner = true
+  check(uncheckedParts(candidate).len == 0 and obs.len == 4 and rejectedInner, "chamada aninhada nao usa ensures externo para requires interno")
+block:
+  let candidate = """
+proc f(x: int): int {.ensures: result > 0.} =
+  result = 1
+proc g(a: openArray[int]): int =
+  result = f(a[a.len])
+"""
+  let avisos = uncheckedParts(candidate)
+  check(avisos.join(" ").contains("argumento com acesso/conta"), "argumento com indice em chamada com ensures fica nao conferido")
+block:
+  let candidate = """
+proc f(x: int): int {.ensures: result > 0.} =
+  result = 1
+proc g(n: int): int =
+  result = f(n + 1)
+"""
+  let avisos = uncheckedParts(candidate)
+  check(avisos.join(" ").contains("argumento com acesso/conta"), "argumento com conta em chamada com ensures fica nao conferido")
+proc runtimeArgumentF(x: int): int =
+  result = 1
+proc runtimeArgumentIndex(a: openArray[int]): int =
+  result = runtimeArgumentF(a[a.len])
+proc runtimeArgumentArith(n: int): int =
+  result = runtimeArgumentF(n + 1)
+var hiddenIndexDefect = false
+try:
+  discard runtimeArgumentIndex([0])
+except IndexDefect:
+  hiddenIndexDefect = true
+check(hiddenIndexDefect, "oraculo runtime: argumento indexado fora da faixa")
+var hiddenOverflowDefect = false
+try:
+  discard runtimeArgumentArith(high(int))
+except OverflowDefect:
+  hiddenOverflowDefect = true
+check(hiddenOverflowDefect, "oraculo runtime: argumento aritmetico estoura")
+block:
+  let candidate = """
+proc f(x: int): int {.ensures: result > 0.} =
+  result = 1
+proc g(n: int): int {.ensures: result == n.} =
+  result = n
+proc h(n: int): int =
+  result = f(g(n) + 1)
+"""
+  check(uncheckedParts(candidate).join(" ").contains("argumento com acesso/conta"), "conta escondida depois de chamada aninhada fica nao conferida")
+proc runtimeNestedArgumentIdentity(n: int): int = n
+proc runtimeNestedArgument(n: int): int =
+  result = runtimeArgumentF(runtimeNestedArgumentIdentity(n) + 1)
+var nestedHiddenOverflow = false
+try:
+  discard runtimeNestedArgument(high(int))
+except OverflowDefect:
+  nestedHiddenOverflow = true
+check(nestedHiddenOverflow, "oraculo runtime: conta aninhada em argumento estoura")
 echo "OK total ", checks, " checks"
