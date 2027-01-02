@@ -566,6 +566,43 @@ e os intervalos não mudaram nesta correção; a resolução geral
 de iteradores, tipos e overloads permanece fora do escopo.
 
 
+## O que a fatia 15 adicionou (2ª parte estreita, testado, 2027-01-02)
+
+**Só `let` local `seq[int]` de literal inteiro**: `let b: seq[int] = @[1, 2, 3]`,
+`let b = @[1, 2, 3]` e vazio só com tipo explícito
+(`let b: seq[int] = @[]`), declarado na indentação direta do
+proc, origem única, sem alias, escape, escrita, chamada
+envolvendo o local ou sombreamento ambíguo. Comprimento e
+faixa/valores exatos vêm do literal; `for v in b:`,
+`for i, v in b:`, `for (i, v) in pairs(b):` e
+`for i, v in pairs(b):` têm a mesma disciplina do parâmetro
+(zero voltas separado, sombra renomeada, fato não vaza,
+break/continue com contexto, atribuir a `i`/`v` apaga).
+Leitura direta `b[i]`/`b.len` também entra.
+
+Continua NÃO CONFERIDO (exit 3): `var` mesmo com literal,
+array ordinal, `newSeq`, cópia de parâmetro, `openArray`
+local, mutação (`add`/`setLen`/`del`/escrita em elemento/
+reatribuição), alias, escape (`return b`), chamada
+envolvendo o local (inclusive `f(b.len)`), elemento não
+literal, sombreamento/redeclaração, declaração aninhada,
+vazio sem tipo, `assume`/`invariant` falando do local,
+`mpairs`/`items` com tupla e `pairs` com
+importação/overload não resolvido. Semântica não coberta não
+vira prova; nenhuma checagem é desligada sem prova e término
+segue não provado.
+
+Resultado medido: `examples/fatia15b_local_literal.nim`
+**8/8 provadas, 0 não conferidos, exit 0**;
+`examples/fatia15b_local_literal_errado.nim` **1/4 provada,
+3 refutadas com contraexemplo, exit 1** (vazio não cobre
+ensures, elemento 2000 fora da faixa, índice do local não
+garante outro vetor), com oráculos runtime Nim dos três
+casos (vazio devolve 0, valor 2000, IndexDefect no outro
+vetor). Suíte com **725 checks** verdes em debug e release
+(653 preservados + 72 novos, Nim 2.4.4, Z3 4.13.4 local
+declarado). Sem release.
+
 ## Como rodar
 
 ```sh
@@ -596,6 +633,8 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia14_break_continue_errado.nim  # 3 refutadas, exit 1
 ./drnim_nim examples/fatia15_pairs.nim        # 8 provadas, exit 0
 ./drnim_nim examples/fatia15_pairs_errado.nim  # 3 refutadas, exit 1
+./drnim_nim examples/fatia15b_local_literal.nim        # 8 provadas, exit 0
+./drnim_nim examples/fatia15b_local_literal_errado.nim # 3 refutadas, exit 1
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -698,7 +737,10 @@ o `z3` do PATH; troque com
 
 ## Próximas fatias (na ordem)
 
-1. `for` sobre local (2ª parte da fatia 15) — hoje avisado
-   como não conferido, até haver modelo seguro de estado e
-   aliasing. Desestruturação de tupla fora de `pairs(a)`
+1. `for` sobre local além do literal estreito da fatia 15b
+   (`var`, cópia, mutação, alias) — hoje avisado como não
+   conferido, até haver modelo seguro de estado e aliasing.
+   Desestruturação de tupla fora de `pairs(a)`
    (`for (lo, hi) in faixas:`) também segue avisada.
+
+A revisão da fatia 15b só modela o literal quando a origem dos tipos e dos operadores de comprimento, construção, indexação e iteração não é ambígua no subconjunto textual. Módulos com imports, outras declarações de topo ou nomes potencialmente sobrecarregados ficam explicitamente NÃO CONFERIDO para o literal. Exemplo reproduzido em Nim 2.4.4: uma sobrecarga de len(seq[int]) pode retornar 7 para um literal de três elementos; o verificador não deve assumir 3 nesse caso. A limitação é conservadora; o verificador não faz resolução semântica de nomes do compilador.
