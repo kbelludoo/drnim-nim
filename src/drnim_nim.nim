@@ -129,6 +129,10 @@
 ## separado. `var`, array, newSeq, cópia de parâmetro,
 ## openArray local, mutação, alias, chamada envolvendo o
 ## local e origem incerta seguem NÃO CONFERIDO.
+## Fatia 16: diagnóstico opt-in (`--diagnostico` /
+## `uncheckedDiagnostics`) classifica os avisos já existentes
+## com código estável de motivo e agrupamento, sem mudar
+## semântica, saída padrão, obrigações ou exit codes.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -3138,6 +3142,145 @@ proc uncheckedParts*(src: string): seq[string] =
     warn(procSigLine, "proc `" & procName & "` sem corpo analisado",
          "")
 
+
+# ---------- fatia 16: diagnóstico opt-in (sem semântica nova) ----------
+# Só classifica, com código estável, os avisos que uncheckedParts
+# já produziu. Não gera obrigação, fato nem aviso novo, não muda
+# texto/exit code da saída padrão e não recomenda alterar código
+# para obter prova. Código específico só quando o texto do aviso
+# (ou o gate de literal) realmente sabe a causa; em dúvida,
+# origem-uso-ambiguo, sem inventar causa.
+
+type UncheckedDiagnostic* = object
+  code*: string         # código estável do motivo
+  explanation*: string  # explicação curta, sem recomendação
+  unchecked*: string    # item original de uncheckedParts, intacto
+
+proc diagnosticFor(src, item: string): UncheckedDiagnostic =
+  result.unchecked = item
+  let motivo = block:
+    let colon = item.find(": ")
+    if colon >= 0: item[colon + 2..^1] else: item
+  template setDiag(c, e: string) =
+    result.code = c; result.explanation = e; return
+  if motivo.startsWith("local literal "):
+    if not literalBuiltinScopeSafe(src):
+      setDiag("origem-ambigua",
+        "o módulo tem import, declaração de topo ou nome que pode " &
+        "sombrear tipo/operador do literal; o verificador textual " &
+        "não resolve nomes, então não atribui fatos ao literal")
+    setDiag("origem-uso-ambiguo",
+      "o local literal ficou fora do escopo estreito e a causa " &
+      "exata (origem, uso ou sombra) não é distinguida aqui")
+  if motivo.startsWith("tipo de parâmetro") or
+     motivo.startsWith("tipo de retorno") or
+     motivo.startsWith("tipo declarado"):
+    setDiag("tipo-fora-do-subset",
+      "só int, seq[int], openArray[int] e array ordinal de int " &
+      "são modelados")
+  if motivo.startsWith("escrita em vetor/campo"):
+    setDiag("mutacao-nao-modelada",
+      "o verificador não modela memória nem escrita em elemento/campo")
+  if motivo.startsWith("chamada a "):
+    setDiag("chamada-sem-contrato",
+      "a chamada não tem contrato conhecido neste arquivo; retorno " &
+      "e efeitos ficam fora da prova")
+  if motivo.startsWith("conta com valor vindo de chamada"):
+    setDiag("chamada-sem-ensures-utilizavel",
+      "sem ensures utilizável como faixa, o valor da chamada não " &
+      "entra na prova de overflow")
+  if motivo.startsWith("argumento com acesso/conta"):
+    setDiag("argumento-nao-conferido",
+      "acesso/conta dentro de argumento de chamada com ensures não " &
+      "é avaliado integralmente pelo subset")
+  if motivo.startsWith("overflow de "):
+    setDiag("sem-faixa-de-elemento",
+      "sem faixa do elemento escrita no requires/assume, o " &
+      "overflow desse acesso não gera obrigação")
+  if "float" in motivo or motivo.startsWith("divisão com"):
+    setDiag("float-fora-do-subset",
+      "float não é modelado; inteiro conferido é div/mod")
+  if motivo.startsWith("operador "):
+    setDiag("operador-fora-do-subset",
+      "esse operador não faz parte do subset conferido")
+  if motivo.startsWith("acesso a campo"):
+    setDiag("campo-fora-do-subset",
+      "campo/método de objeto não é modelado")
+  if motivo.startsWith("índice aninhado"):
+    setDiag("indice-aninhado",
+      "o acesso interno de índice aninhado não ganha obrigação")
+  if motivo.startsWith("código de topo"):
+    setDiag("codigo-de-topo",
+      "só corpo de proc/func é analisado")
+  if motivo.startsWith("proc genérico"):
+    setDiag("generico-fora-do-subset",
+      "genérico não é modelado pelo subset textual")
+  if motivo.startsWith("pragma ") or
+     motivo.startsWith("pragma fora"):
+    setDiag("pragma-ignorado",
+      "esse pragma não é lido pelo verificador")
+  if motivo.startsWith("valor padrão"):
+    setDiag("valor-padrao-nao-conferido",
+      "valor padrão de parâmetro não entra no contexto")
+  if motivo.startsWith("assinatura em várias linhas"):
+    setDiag("assinatura-nao-modelada",
+      "assinatura fora do formato de uma linha pode não ser lida")
+  if "com rótulo" in motivo:
+    setDiag("rotulo-nao-modelado",
+      "break/continue com rótulo não é modelado")
+  if "fora de loop ou dentro de construção" in motivo:
+    setDiag("fluxo-nao-modelado",
+      "break/continue fora de loop modelado não entra na prova")
+  if motivo.startsWith("`invariant` fora"):
+    setDiag("invariante-fora-de-posicao",
+      "invariant só é lido no corpo direto de um while")
+  if motivo.startsWith("`for` fora do formato"):
+    setDiag("formato-de-for-nao-modelado",
+      "esse formato de for (origem, alvo ou variáveis) não é o " &
+      "formato conferido; a causa exata não é distinguida aqui")
+  if motivo.startsWith("declaração múltipla"):
+    setDiag("desestruturacao-nao-modelada",
+      "declaração múltipla/desestruturação não é modelada")
+  if motivo.startsWith("expressão em várias linhas"):
+    setDiag("expressao-multilinha",
+      "continuação de expressão não é conferida como parte da conta")
+  if motivo.startsWith("segundo `elif`"):
+    setDiag("elif-nao-conferido",
+      "só o primeiro elif é conferido por caminho")
+  if "sem `if` correspondente" in motivo:
+    setDiag("fluxo-nao-modelado",
+      "elif/else sem if correspondente no subset")
+  if "alvo que não é variável simples" in motivo:
+    setDiag("alvo-nao-simples",
+      "inc/dec só é modelado em variável simples")
+  if "sem corpo analisado" in motivo:
+    setDiag("proc-sem-corpo",
+      "proc sem corpo analisado não conferiu nada")
+  if "fora do subset, não conferido" in motivo:
+    setDiag("construcao-fora-do-subset",
+      "essa construção não faz parte do subset conferido")
+  setDiag("origem-uso-ambiguo",
+    "o item ficou fora da prova e a causa exata não é " &
+    "distinguida pelo diagnóstico")
+
+proc uncheckedDiagnostics*(src: string): seq[UncheckedDiagnostic] =
+  ## Diagnóstico opt-in: um item por aviso de uncheckedParts, na
+  ## mesma ordem e com o texto original intacto em `unchecked`.
+  for item in uncheckedParts(src):
+    result.add diagnosticFor(src, item)
+
+proc diagnosticGroups*(src: string):
+    seq[tuple[code: string, count: int]] =
+  ## Agrupamento por código de motivo, na ordem da primeira
+  ## ocorrência. Só para o modo opt-in; não é aviso novo.
+  for d in uncheckedDiagnostics(src):
+    var found = false
+    for g in result.mitems:
+      if g.code == d.code:
+        inc g.count; found = true; break
+    if not found:
+      result.add (d.code, 1)
+
 # ---------- Z3 ----------
 
 proc checkWithZ3*(ob: Obligation, z3Path: string):
@@ -3188,8 +3331,10 @@ proc defaultZ3*(): string =
 when isMainModule:
   var z3Path = defaultZ3()
   var file = ""
+  var diagnostico = false
   for arg in commandLineParams():
     if arg.startsWith("--z3="): z3Path = arg[5..^1]
+    elif arg == "--diagnostico": diagnostico = true
     else: file = arg
   if file.len == 0:
     echo "uso: drnim_nim [--z3=caminho] arquivo.nim"
@@ -3211,6 +3356,14 @@ when isMainModule:
     echo "NÃO CONFERIDO ", u
   echo "total: ", obs.len, " obrigações, ", proved, " provadas, ",
        refuted, " refutadas, ", unchecked.len, " não conferidos"
+  if diagnostico:
+    # fatia 16: seção opt-in depois da saída padrão intacta;
+    # mesmo exit code, nenhuma obrigação/aviso novo
+    echo "diagnóstico (opt-in):"
+    for (code, count) in diagnosticGroups(src):
+      echo "  ", code, ": ", count
+    for d in uncheckedDiagnostics(src):
+      echo "  [", d.code, "] ", d.unchecked, " | ", d.explanation
   # 0 = provado inteiro; 1 = refutado; 3 = obrigações ok mas sobrou
   # parte fora do subset sem conferir (fatia 6: nunca sucesso mudo)
   quit(if refuted > 0: 1 elif unchecked.len > 0: 3 else: 0)

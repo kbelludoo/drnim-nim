@@ -2747,4 +2747,104 @@ check(uncheckedParts(localImported).len > 0,
       "local literal in module with import stays unchecked")
 check(not checkWithZ3(obligations(localImported)[0], z3).proved,
       "imported module does not make literal length a fact")
+
+# Fatia 16: diagnostico opt-in, sem semantica nova. uncheckedParts,
+# obrigacoes e resultados identicos; codigo so classifica o aviso.
+proc diagCodes(src: string): seq[string] =
+  for d in uncheckedDiagnostics(src): result.add d.code
+
+let diagImport = uncheckedDiagnostics(localImported)
+check(diagImport.len == uncheckedParts(localImported).len and
+      diagImport.len > 0 and
+      diagImport[0].unchecked == uncheckedParts(localImported)[0],
+      "diagnostico preserva uncheckedParts intacto e na ordem")
+check("origem-ambigua" in diagCodes(localImported),
+      "diagnostico: literal com import e origem-ambigua")
+check("origem-ambigua" in diagCodes(localOverload),
+      "diagnostico: len sobrecarregado e origem-ambigua")
+let diagEscape = """
+proc f(): int =
+  let b: seq[int] = @[1, 2, 3]
+  result = b.len
+  echo b
+"""
+check(uncheckedParts(diagEscape).len > 0 and
+      "origem-uso-ambiguo" in diagCodes(diagEscape),
+      "diagnostico: causa nao distinguida e origem-uso-ambiguo")
+check("tipo-fora-do-subset" in diagCodes(
+  "proc f(x: float): int =\n  result = 1\n"),
+  "diagnostico: tipo float")
+check("mutacao-nao-modelada" in diagCodes(
+  "proc f(a: openArray[int]): int =\n  a[0] = 1\n  result = a[0]\n"),
+  "diagnostico: escrita em vetor")
+check("chamada-sem-contrato" in diagCodes(
+  "proc f(): int =\n  result = externa()\n"),
+  "diagnostico: chamada sem contrato")
+check("sem-faixa-de-elemento" in diagCodes("""
+proc f(a: openArray[int]): int {.requires: a.len > 0.} =
+  result = a[0] + 1
+"""),
+  "diagnostico: overflow sem faixa de elemento")
+check("formato-de-for-nao-modelado" in diagCodes("""
+proc f(): int =
+  var b = @[1, 2, 3]
+  for v in b:
+    result += v
+"""),
+  "diagnostico: for sobre var local nao modelado")
+check("construcao-fora-do-subset" in diagCodes("""
+proc f(x: int): int =
+  case x
+  of 1: result = 1
+  else: result = 0
+"""),
+  "diagnostico: case fora do subset")
+check("rotulo-nao-modelado" in diagCodes("""
+proc f(a: openArray[int]): int =
+  for v in a:
+    break rotulo
+  result = 0
+"""),
+  "diagnostico: break com rotulo")
+# paridade: diagnostico nao muda obrigacoes nem resultados Z3
+for exemplo in ["examples/fatia7_ravel_original.nim",
+                "examples/fatia7_ravel_contrato.nim",
+                "examples/fatia9_fjliteral_original.nim",
+                "examples/fatia9_fjliteral_contrato.nim",
+                "examples/fatia11_montadora_original.nim",
+                "examples/fatia11_montadora_contrato.nim",
+                "examples/fatia6_fora_do_subset.nim"]:
+  let srcEx = readFile(exemplo)
+  let obsAntes = obligations(srcEx)
+  let diagEx = uncheckedDiagnostics(srcEx)
+  let obsDepois = obligations(srcEx)
+  check(obsAntes.len == obsDepois.len and
+        diagEx.len == uncheckedParts(srcEx).len,
+        "paridade diagnostico contagens: " & exemplo)
+  var mesmos = obsAntes.len == obsDepois.len
+  for i in 0..<obsAntes.len:
+    if obsAntes[i].desc != obsDepois[i].desc or
+       checkWithZ3(obsAntes[i], z3).proved !=
+         checkWithZ3(obsDepois[i], z3).proved:
+      mesmos = false
+  check(mesmos, "paridade diagnostico obrigacoes/resultados: " & exemplo)
+  var textos = diagEx.len == uncheckedParts(srcEx).len
+  for i in 0..<diagEx.len:
+    if diagEx[i].unchecked != uncheckedParts(srcEx)[i] or
+       diagEx[i].code.len == 0 or diagEx[i].explanation.len == 0:
+      textos = false
+    if "remova" in diagEx[i].explanation.toLowerAscii or
+       "remover" in diagEx[i].explanation.toLowerAscii:
+      textos = false
+  check(textos, "paridade diagnostico textos/sem recomendacao: " & exemplo)
+let grupos = diagnosticGroups(readFile("examples/fatia6_fora_do_subset.nim"))
+var somaGrupos = 0
+for g in grupos: somaGrupos += g.count
+check(grupos.len > 0 and somaGrupos ==
+      uncheckedParts(readFile("examples/fatia6_fora_do_subset.nim")).len,
+      "diagnostico: agrupamento soma todos os avisos")
+check(uncheckedDiagnostics(
+        readFile("examples/fatia15b_local_literal.nim")).len == 0,
+      "diagnostico: exemplo provado inteiro sem aviso novo")
+
 echo "OK total ", checks, " checks"
