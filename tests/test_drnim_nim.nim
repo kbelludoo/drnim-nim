@@ -1985,4 +1985,79 @@ check(runtimeSoma([1, 0, 2, 0, 3]) == 6,
 check(runtimeZeroVoltas(emptyLoopFixture) == -1 and
       runtimeZeroVoltas([9]) == 1,
       "oraculo runtime: break nao cobre zero voltas")
+# Regressao PR8: break pode sair de while interno com a condicao
+# ainda verdadeira. Assumir a negacao criava contexto impossivel
+# e provava falsamente a manutencao de um invariante externo.
+checkFor("""
+proc f(a: openArray[int]): int {.requires: a.len > 0, ensures: result == 0.} =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    {.invariant: i == 0.}
+    while j < 1:
+      {.invariant: j == 0.}
+      break
+    inc i
+  result = i
+""", [true, false, true, true, true, true], "break interno nao assume condicao falsa e refuta invariante externo")
+checkFor("""
+proc f(a: openArray[int]): int {.requires: a.len > 0, ensures: result == 0.} =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    {.invariant: i == 0.}
+    while j < 1:
+      {.invariant: j == 0.}
+      if j == 0:
+        break
+      inc j
+    inc i
+  result = i
+""", [true, false, false, true, true, true, true, true], "break interno condicional tambem refuta manutencao externa")
+checkFor("""
+proc f(a: openArray[int]): int {.requires: a.len <= 1.} =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len and j >= i and j >= 0 and j <= 1.}
+    while j < 1:
+      {.invariant: j >= 0 and j <= 1.}
+      inc j
+    inc i
+  result = j
+""", [true, true, true, true, true, true], "while interno sem break preserva condicao falsa na saida normal")
+checkFor("""
+proc f(a: openArray[int]): int =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    while j < 1:
+      {.invariant: j == 0.}
+      break
+    inc i
+  result = i
+""", [true, true, true, true, true], "break interno com invariante externo valido continua prova")
+# Oraculos runtime, mesmos corpos sem pragmas:
+proc runtimeNestedBreakInvalidInvariant(a: openArray[int]): int =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    while j < 1:
+      break
+    inc i
+  result = i
+proc runtimeNestedNormalExit(a: openArray[int]): int =
+  var i = 0
+  var j = 0
+  while i < a.len:
+    while j < 1:
+      inc j
+    inc i
+  result = j
+check(runtimeNestedBreakInvalidInvariant([0]) == 1,
+      "oraculo runtime: break interno deixa condicao verdadeira e i=1")
+check(runtimeNestedNormalExit([0]) == 1 and
+      runtimeNestedNormalExit(emptyLoopFixture) == 0,
+      "oraculo runtime: while interno sem break termina normalmente")
 echo "OK total ", checks, " checks"
