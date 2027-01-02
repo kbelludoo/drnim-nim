@@ -2717,4 +2717,34 @@ check(runtimeLitSoma() == 60,
       "oraculo runtime: soma do literal confere")
 
 
+# A local literal can only use the built-in length and indexing.
+let localOverload = """
+proc len(a: seq[int]): int =
+  7
+proc f(): int {.ensures: result == 3.} =
+  let a: seq[int] = @[1, 2, 3]
+  result = a.len
+"""
+check(uncheckedParts(localOverload).len > 0,
+      "local literal with custom len is explicitly unchecked")
+let localOverloadObs = obligations(localOverload)
+check(localOverloadObs.len == 1 and
+      not checkWithZ3(localOverloadObs[0], z3).proved,
+      "custom len does not prove builtin length")
+proc runtimeLocalLength(): int =
+  proc len(a: seq[int]): int = 7
+  let a: seq[int] = @[1, 2, 3]
+  result = a.len
+check(runtimeLocalLength() == 7, "runtime local len overload is seven")
+
+let localImported = """
+import std/sequtils
+proc f(): int {.ensures: result == 3.} =
+  let a: seq[int] = @[1, 2, 3]
+  result = a.len
+"""
+check(uncheckedParts(localImported).len > 0,
+      "local literal in module with import stays unchecked")
+check(not checkWithZ3(obligations(localImported)[0], z3).proved,
+      "imported module does not make literal length a fact")
 echo "OK total ", checks, " checks"
