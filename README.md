@@ -436,6 +436,78 @@ anterior continuam conservadoramente refutadas. Isto é um verificador de um
 subset: não é uma prova geral da segurança de qualquer programa Nim; não
 desative checagens com base em casos não conferidos ou fora desse subset.
 
+## O que a fatia 14 adicionou (testado, 2027-01-02)
+
+**`break`/`continue` sem rótulo dentro de `while`/`for`** (só
+`if` entre eles e o loop) entram na prova — eram avisados
+como não conferidos. O que passa a valer:
+
+- **Guarda que sai**: `if i < 0: break` (ou `continue`) deixa
+  `i >= 0` valendo nas linhas depois do `if`, na mesma volta,
+  igual à guarda com `return`. Break dentro de loop interno
+  só sai daquele loop e não vaza guarda do ramo de fora.
+- **Invariante no ponto da saída/volta**: a manutenção por
+  caminho já encerrava o caminho no `break`/`continue` com
+  obrigação de o invariante valer ali — `continue` que quebra
+  o invariante (ex.: `total += 1` sem avançar `i` com
+  invariante `total == i`) refuta com contraexemplo. O
+  invariante provado também é o fato que vale depois do loop
+  na saída por `break`.
+- **Caminho de saída por break no `ensures`**, com o contexto
+  do ponto do break (condição do `if`, invariante), separado
+  do caminho de zero voltas e do de saída normal: `break` com
+  `result = 1` dentro do loop **não** cobre o zero voltas que
+  devolve `-1` — esse caminho continua refutando.
+- **Código depois de `break`/`continue` no mesmo bloco não
+  executa**: não emite obrigação, não muda fato nem caminho
+  de `ensures` (`return` depois de `break` não cobre ramo).
+- Atribuição num ramo que sai não apaga o contexto de fora
+  (invariante, limite, `requires`) pras linhas depois do
+  `if`: no caminho que chega ali ela não executou. Mudança
+  em ramo sobrevivente continua apagando, como antes.
+
+Continua avisado (NÃO CONFERIDO, exit 3): `break`/`continue`
+fora de loop, com rótulo (`break externo`) ou dentro de
+construção não modelada (`block:`, `case`, `try` — lá o
+`break` sai daquela construção, não necessariamente do
+loop). Limites que ficam: **término do loop não é provado**
+(`continue` sem avançar nada prova o invariante e pode
+rodar pra sempre); fato específico do ponto do `break` não
+vira fato conjuntivo depois do loop (saída normal, saída
+por break e zero voltas são caminhos diferentes — o que
+vale depois é o invariante e os fatos de antes sobre
+variável não mudada; o resto entra pelo caminho de
+`ensures` do break e pela guarda dentro do loop);
+`result = expr` dentro de `for` com `break` segue
+conservador no `ensures`, como já era sem break.
+
+Resultado medido: `examples/fatia14_break_continue.nim`
+**21/21 provadas, 0 não conferidos, exit 0** (busca com
+break, soma com continue pulando zero, guarda com break);
+`examples/fatia14_break_continue_errado.nim` **15/18, 3
+refutadas com contraexemplo, exit 1** (ensures do caminho
+do break, invariante quebrado no continue, zero voltas).
+Suíte com **530 checks** verdes em debug e release (432 da
+revisão das fatias 10–13 + 98 novos, Nim 2.4.4, Z3 4.13.4
+local), incluindo oráculos runtime de busca/soma/zero
+voltas. Sem release.
+
+## Revisão independente da fatia 14 (2027-01-02)
+
+A revisão reproduziu os 530 checks e encontrou um falso sucesso em `while`
+aninhado: assumir a condição negada após `break` interno criava um contexto
+impossível, ocultando a violação do invariante externo. O contraexemplo foi
+confirmado com execução Nim real. A versão revisada só usa a condição
+negada na saída normal quando o corpo não pode conter `break`; na dúvida,
+conserva apenas o invariante já conferido. O `while` interno sem `break`
+continua provando a saída normal; os casos válido e inválido com `break`
+foram testados separadamente.
+
+**561 checks** passaram em debug e release (530 originais + 31 novos,
+Nim 2.4.4, Z3 4.13.3), incluindo oráculos runtime. A revisão também
+repetiu os contraexemplos das fatias 10–13. Isto não prova término nem a
+segurança de construções não conferidas; preserva as limitações do subset.
+
 ## Como rodar
 
 ```sh
@@ -462,6 +534,8 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia11_montadora_contrato.nim  # 13 provadas, exit 0
 ./drnim_nim examples/fatia12_while_aninhado.nim      # 22 provadas, exit 0
 ./drnim_nim examples/fatia13_for_elemento.nim        # 9 provadas, exit 0
+./drnim_nim examples/fatia14_break_continue.nim      # 21 provadas, exit 0
+./drnim_nim examples/fatia14_break_continue_errado.nim  # 3 refutadas, exit 1
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -470,7 +544,7 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-13)
+## Formato aceito (subset das fatias 1-14)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -491,7 +565,9 @@ o `z3` do PATH; troque com
   por caminho; guarda com `return` deixa a negação valendo no
   resto do ramo/volta; acesso na condição também gera
   obrigação; manutenção do invariante por caminho, um por ramo
-  do corpo),
+  do corpo), `break`/`continue` sem rótulo dentro de
+  `while`/`for` (guarda que sai, invariante no ponto da
+  saída/volta, código depois deles no bloco não executa),
   acessos `x[expr]`, atribuições simples (`let/var x = expr`,
   `inc/dec x`, `x += expr`, `x -= expr` — acumulação e incremento
   geram obrigação de overflow) e chamadas a procs com contrato.
@@ -530,7 +606,11 @@ o `z3` do PATH; troque com
   a conta é avisada. A faixa vale pro acesso exato escrito (`a[i]`
   não cobre `a[j]`). Divisão é só `div`/`mod` de inteiro (o `/` de
   float fica fora).
-- `break/continue` ainda não entram (avisados, exit 3). No máximo
+- `break/continue` com rótulo, fora de loop ou dentro de
+  construção não modelada (`block:`/`case`/`try`) continuam
+  avisados (exit 3); término do loop não é provado e fato
+  específico do ponto do `break` não vira fato conjuntivo
+  depois do loop (ver fatia 14). No máximo
   um `elif` com atribuição a `result` por `if`. Atribuição dentro
   do `while` não vira fato pras voltas seguintes — só o
   invariante carrega informação de uma volta pra outra, que é o
@@ -553,5 +633,3 @@ o `z3` do PATH; troque com
 
 1. Enumerado/elemento com desestruturação de tupla
    (`for (lo, hi) in faixas:`) — hoje avisado como não conferido.
-2. `break/continue` dentro de `while`/`for` com contexto —
-   hoje avisados como não conferidos.
