@@ -110,6 +110,17 @@
 ## não a restabelece. Sobre não-parâmetro (local/tabela/
 ## expressão) e com desestruturação de tupla (`for (lo, hi) in
 ## faixas:`, `for i, (lo, hi) in faixas:`) continua avisado.
+## Fatia 15 (1ª parte): tupla/pairs sobre parâmetro —
+## `for (i, v) in pairs(a):` e `for i, v in pairs(a):`, com
+## `a` parâmetro do proc, são a mesma semântica do enumerado
+## da fatia 11 (0 <= i < a.len, v == a[i], faixa esquemática
+## vale para v, escopo/sombreamento, zero voltas, break/
+## continue da fatia 14) e entram na prova normalizados para
+## ele. `for` sobre local continua NÃO CONFERIDO (sem modelo
+## seguro de estado/aliasing), e pairs sobre local/tabela/
+## expressão, mpairs, items com tupla, tupla de 3 ou
+## desestruturação aninhada seguem avisados: semântica não
+## coberta não vira prova.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -246,6 +257,7 @@ type
   ProcInfo = object
     name: string
     params: seq[string]
+    pairsParams: seq[string] # exact immutable zero-based vector parameters
     requires: string      # "" se não tem
     ensures: string
     body: seq[tuple[lineNo: int, indent: int, text: string]]
@@ -315,7 +327,11 @@ proc parseProcs(src: string): seq[ProcInfo] =
               let nm = n.strip().strip(chars = {'*'})
               if nm.len > 0 and nm[0].isAlphaAscii: pending.add nm
             if colon >= 0:
-              for nm in pending: cur.params.add nm
+              let typ = group[colon + 1..^1].strip()
+              for nm in pending:
+                cur.params.add nm
+                if typ in ["openArray[int]", "seq[int]"]:
+                  cur.pairsParams.add nm
               pending = @[]
           for nm in pending: cur.params.add nm
       cur.requires = extractPragma(line, "requires")
@@ -501,6 +517,61 @@ proc rangeOpAtTopLevel(rest: string): int =
       return i
     inc i
   -1
+
+proc pairsName(n: string): string =
+  # Conservative Nim style-insensitive identifier comparison.
+  n.toLowerAscii.replace("_", "")
+
+proc pairsBuiltinScopeSafe(src: string): bool =
+  # The textual checker cannot resolve imported or user-defined overloads,
+  # even on a perfectly valid openArray/seq parameter. Refuse these files
+  # rather than pretending our normalized iterator is system.pairs.
+  for raw in src.splitLines():
+    let line = raw.strip()
+    if line.len == 0 or line.startsWith("#"): continue
+    let words = line.splitWhitespace()
+    if words[0] in ["import", "from", "include", "iterator", "template", "macro"]:
+      return false
+    if words[0] in ["proc", "func"] and words.len > 1 and
+       pairsName(words[1].split('(')[0].strip(chars = {'*'})) == "pairs":
+      return false
+  true
+
+proc parsePairsFor(line: string):
+    tuple[idx, elem, arr: string, ok: bool] =
+  ## Fatia 15: reconhece só as formas de pairs com semântica
+  ## idêntica ao enumerado da fatia 11:
+  ##   for (i, v) in pairs(a):
+  ##   for i, v in pairs(a):
+  ## nomes simples e distintos, vetor identificador simples.
+  ## Qualquer outra forma (tupla de 3, desestruturação
+  ## aninhada, pairs de expressão, mpairs/items) não casa e
+  ## continua avisada pelo uncheckedParts.
+  if not line.startsWith("for ") or not line.endsWith(":"):
+    return
+  let inIdx = line.find(" in ")
+  if inIdx < 0: return
+  var varPart = line[4..<inIdx].strip()
+  if varPart.startsWith("(") and varPart.endsWith(")"):
+    varPart = varPart[1..^2].strip()
+  let nomes = varPart.split(',').mapIt(it.strip())
+  if nomes.len != 2: return
+  for n in nomes:
+    if n.len == 0 or not (n[0].isAlphaAscii or n[0] == '_') or
+       not n.allCharsInSet(Letters + Digits + {'_'}) or
+       n in ["result", "pairs", "mpairs", "items", "for", "in"]:
+      return
+  if pairsName(nomes[0]) == pairsName(nomes[1]) or
+     nomes.anyIt(pairsName(it) == "pairs"): return
+  let rest = line[inIdx + 4 .. ^2].strip()  # sem o ':' final
+  if not rest.startsWith("pairs(") or not rest.endsWith(")"):
+    return
+  let arr = rest[6..^2].strip()
+  if arr.len == 0 or not (arr[0].isAlphaAscii or arr[0] == '_') or
+     not arr.allCharsInSet(Letters + Digits + {'_'}) or
+     arr in ["result", "pairs", "mpairs", "items"]:
+    return
+  (nomes[0], nomes[1], arr, true)
 
 proc elemRangeFacts(sourceFacts: seq[string], arr, elem: string,
                     bannedIdx: seq[string],
@@ -1036,7 +1107,7 @@ proc arithObligations(line: string,
 const IntLow = "-9223372036854775808"
 const IntHigh = "9223372036854775807"
 
-proc scopeForNames(p: var ProcInfo) =
+proc scopeForNames(p: var ProcInfo, builtinPairsSafe: bool) =
   ## O SMT usa nomes planos. Só renomeia identificadores que escondem
   ## outro no for. Em "for i in 0 ..< i", o limite lê o i de fora.
   type Binding = tuple[indent: int, isFor: bool, name, alias: string]
@@ -1045,6 +1116,14 @@ proc scopeForNames(p: var ProcInfo) =
     while bindings.len > 0 and (bl.indent < bindings[^1].indent or
         (bindings[^1].isFor and bl.indent == bindings[^1].indent)):
       discard bindings.pop()
+    # Only normalize when the built-in zero-based iterator is unambiguous
+    # in our restricted source subset and the name is still a parameter.
+    let pf = parsePairsFor(bl.text)
+    if pf.ok and builtinPairsSafe and pf.arr in p.pairsParams and
+       not p.params.anyIt(pairsName(it) == "pairs") and
+       not bindings.anyIt(pairsName(it.name) in [pairsName(pf.arr), "pairs"]):
+      bl.text = "for " & pf.idx & ", " & pf.elem & " in " &
+                pf.arr & ":"
     let isFor = bl.text.startsWith("for ")
     # fatia 11: `for i, v in a:` liga dois nomes (índice e
     # elemento); cada um sombreia/renomeia como o iterador
@@ -1095,8 +1174,9 @@ proc obligations*(src: string): seq[Obligation] =
   var byName = initTable[string, ProcInfo]()
   for p in procs: byName[p.name] = p
 
+  let builtinPairsSafe = pairsBuiltinScopeSafe(src)
   for p in procs.mitems:
-    scopeForNames(p)
+    scopeForNames(p, builtinPairsSafe)
     var baseFacts: seq[string] = @[]
     # tamanhos nunca negativos e len é int (fatia 5: o teto é o que
     # prova `inc i` quando a condição diz `i < x.len`)
@@ -1733,7 +1813,11 @@ proc obligations*(src: string): seq[Obligation] =
             # nenhum e o uncheckedParts avisa: lá a primeira
             # variável pode não ser índice.
             let nomes = varPart.split(',').mapIt(it.strip())
-            if nomes.len == 2 and restIsParam and
+            let exactPairsParam = builtinPairsSafe and restIsParam and
+              rest in p.pairsParams and
+              not p.params.anyIt(pairsName(it) == "pairs") and
+              not localsDeclared.anyIt(pairsName(it.name) in [pairsName(rest), "pairs"])
+            if nomes.len == 2 and exactPairsParam and
                nomes.allIt(it.len > 0 and
                  it.allCharsInSet(Letters + Digits + {'_'})):
               varName = nomes[0]
@@ -2223,6 +2307,7 @@ proc uncheckedParts*(src: string): seq[string] =
   ## lista do que o verificador não conferiu, "linha N: motivo".
   ## Vazia = o arquivo inteiro está dentro do subset conferido.
   let procs = parseProcs(src)
+  let builtinPairsSafe = pairsBuiltinScopeSafe(src)
   var known = initHashSet[string]()
   var byName = initTable[string, ProcInfo]()
   for p in procs:
@@ -2335,6 +2420,13 @@ proc uncheckedParts*(src: string): seq[string] =
               if callee.ensures.len == 0 or name == procName or
                  argCount != callee.params.len:
                 uncoveredCall = name
+          elif name in ["pairs", "mpairs", "items"] and
+               code.strip().startsWith("for "):
+            # iterador na linha do for: quem avisa forma não
+            # coberta é a conferência do próprio for (fatia 15:
+            # só pairs(a) sobre parâmetro entra; o resto avisa
+            # uma vez, sem duplicar como chamada desconhecida)
+            discard
           elif name notin ["echo", "requires", "ensures", "invariant",
                            "assume", "if", "elif", "while", "for",
                            "return", "not", "and", "or"]:
@@ -2584,17 +2676,42 @@ proc uncheckedParts*(src: string): seq[string] =
           # quando `a` é parâmetro do proc (no subset,
           # openArray/seq de int: i é índice, v é a[i]).
           # Tabela/local/desestruturação continua avisado.
+          # Fatia 15: `for (i, v) in pairs(a):` e
+          # `for i, v in pairs(a):` com `a` parâmetro (não
+          # sombreado por local) são o mesmo enumerado.
+          # pairs sobre local/tabela/expressão, mpairs,
+          # items com tupla e tupla de 3 continuam avisados;
+          # `for` sobre local segue NÃO CONFERIDO.
           let nomes = varPart.split(',')
-          okFor = nomes.len == 2 and
+          let pf = parsePairsFor(line)
+          let pfIsParam = pf.ok and builtinPairsSafe and
+            procName in byName and
+            pf.arr in byName[procName].pairsParams and
+            not byName[procName].params.anyIt(pairsName(it) == "pairs") and
+            not localsU.anyIt(pairsName(it.name) in [pairsName(pf.arr), "pairs"])
+          let implicitPairsSafe = builtinPairsSafe and alvoIsParam and
+            alvo in byName[procName].pairsParams and
+            not byName[procName].params.anyIt(pairsName(it) == "pairs") and
+            not localsU.anyIt(pairsName(it.name) in [pairsName(alvo), "pairs"])
+          okFor = (nomes.len == 2 and
             nomes.allIt(it.strip().len > 0 and
               it.strip().allCharsInSet(
                 Letters + Digits + {'_'})) and
-            alvoIsParam
+            implicitPairsSafe) or pfIsParam
       if not okFor:
         warn(lineNo, "`for` fora do formato conferido " &
-             "(`for i in A ..< B:`, `for i, v in a:` ou " &
-             "`for v in a:` com `a` parâmetro): elemento/" &
-             "índice do loop não é garantido", trecho)
+             "(`for i in A ..< B:`, `for i, v in a:`, " &
+             "`for v in a:` ou `for (i, v) in pairs(a):` " &
+             "com `a` parâmetro): elemento/índice do loop " &
+             "não é garantido", trecho)
+      if inIdx >= 0:
+        var names = line[4..<inIdx].strip()
+        if names.startsWith("(") and names.endsWith(")"):
+          names = names[1..^2]
+        for n in names.split(','):
+          let nm = n.strip()
+          if nm.len > 0 and nm.allCharsInSet(Letters + Digits + {'_'}):
+            localsU.add (nm, indent + 1)
       stack.add (indent, "for", 0)
     elif fw == "while":
       # fatia 12: while dentro de while/if/for enxerga o
