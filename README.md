@@ -511,8 +511,10 @@ segurança de construções não conferidas; preserva as limitações do subset.
 ## O que a fatia 15 adicionou (1ª parte, testado, 2027-01-02)
 
 **Tupla/`pairs` sobre parâmetro**: `for (i, v) in pairs(a):`
-e `for i, v in pairs(a):`, com `a` parâmetro do proc, entram
-na prova — são a mesma semântica do enumerado da fatia 11
+e `for i, v in pairs(a):`, com `a` parâmetro imutável de tipo
+exato `openArray[int]` ou `seq[int]`, entram na prova apenas
+quando o `pairs` builtin não tem importações ou declarações
+que o verificador textual não consiga resolver. São a mesma semântica do enumerado da fatia 11
 (`0 <= i < a.len`, `v == a[i]`, faixa esquemática do
 `requires`/`assume` vale para `v`, sombreamento renomeado,
 zero voltas como caminho separado, `break`/`continue` da
@@ -527,7 +529,12 @@ sombreando o parâmetro — sem modelo seguro de estado e
 aliasing, fica para a 2ª parte), `pairs` sobre tabela/
 expressão, `mpairs`, `items` com tupla, tupla de 3,
 desestruturação aninhada (`for (i, (lo, hi)) in pairs(a):`)
-e nome repetido. Semântica não coberta não vira prova.
+e nome repetido. A revisão independente também exclui arrays
+(inclusive os de limite ordinal diferente de zero), parâmetros
+mutáveis, importações e iteradores potencialmente sobrecarregados;
+esses casos não recebem limites artificiais do índice. Semântica
+não coberta não vira prova. Se houver também refutação, exit 1
+prevalece sobre exit 3.
 Limites de antes seguem: término do loop não é provado e
 nenhuma checagem é desligada sem prova.
 
@@ -535,10 +542,28 @@ Resultado medido: `examples/fatia15_pairs.nim` **8/8
 provadas, 0 não conferidos, exit 0**;
 `examples/fatia15_pairs_errado.nim` **0/3, 3 refutadas com
 contraexemplo, exit 1** (sem faixa, zero voltas, atribuir
-ao índice). Suíte com **624 checks** verdes em debug e
+ao índice, este último é um fixture textual do verificador,
+não um programa Nim válido: índices de `pairs` são imutáveis).
+Suíte original com **624 checks** verdes em debug e
 release (561 da revisão da fatia 14 + 63 novos, Nim 2.4.4,
 Z3 4.13.4 local), incluindo oráculos runtime de
 soma/busca/continue/zero voltas. Sem release.
+
+Revisão independente conservadora: **640 checks** em debug e release
+(Nim 2.4.4, Z3 4.13.3 real). Dois arrays ordinais e uma sobrecarga
+importada causam `IndexDefect` no Nim real, embora a versão
+original os declarasse provados. Agora as três formas são
+não conferidas, sem hipótese artificial de índice. Isso não
+certifica a resolução geral de overloads de Nim.
+Uma segunda correção independente aplica a mesma restrição ao
+enumerado implícito de duas variáveis (`for i, v in a:`), que
+também usa `pairs` no Nim e reproduzia os mesmos contraexemplos
+com arrays ordinais e sobrecarga importada. A suíte combinada
+revisada tem **653 checks** em debug e release (Nim 2.4.4,
+Z3 4.13.3 real), incluindo oráculos runtime de `IndexDefect`
+e casos válidos dos dois formatos. Os laços de elemento único
+e os intervalos não mudaram nesta correção; a resolução geral
+de iteradores, tipos e overloads permanece fora do escopo.
 
 
 ## Como rodar
@@ -587,9 +612,13 @@ o `z3` do PATH; troque com
   quem chama, inclusive aninhado (`fac(g())`) e via variável
   (`let x = g()`).
 - Corpo com `for i in 0 ..< x.len:` (ou `..`), `for i, v in x:`
-  enumerado com `x` parâmetro do proc (`0 <= i < x.len` e
+  enumerado com `x` parâmetro imutável de tipo exato
+  `openArray[int]` ou `seq[int]` e sem possíveis sobrecargas de
+  `pairs` (`0 <= i < x.len` e
   `v == x[i]` no corpo), `for (i, v) in pairs(x):` e
-  `for i, v in pairs(x):` com `x` parâmetro (mesma semântica
+  `for i, v in pairs(x):` com `x` parâmetro imutável de tipo
+  exato `openArray[int]` ou `seq[int]` e sem importações ou
+  possíveis sobrecargas do iterador (mesma semântica
   do enumerado; `for` sobre local continua não conferido),
   `for v in x:` só elemento com `x`
   parâmetro do proc (a faixa esquemática de elemento do
