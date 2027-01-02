@@ -418,6 +418,24 @@ Suíte com **374 checks** verdes (292 das fatias 1-12 + 82
 novos, Nim 2.4.4), contagens dos exemplos anteriores
 intactas.
 
+## Revisão independente das fatias 10–13 (2027-01-02)
+
+A revisão com Nim 2.4.4 e Z3 4.13.3 reproduziu os 374 checks originais e
+identificou falsos sucessos em retornos/atribuições dentro de laços que podem
+executar zero vezes. A correção mantém o caminho da rama externa que não
+executa o laço. Também separa o contexto de contratos de chamadas irmãs,
+ordena substituições aninhadas sem sobreposição, e evita sucesso integral
+quando argumentos com índices ou contas não são conferidos integralmente.
+
+A suíte corrigida tem **432 checks**, aprovados em debug e release, incluindo
+oráculos reais de execução Nim. Os cinco casos adversariais de zero voltas e
+as chamadas com precondições falsas são refutados. Avaliações de argumentos
+que ainda não são modeladas integralmente retornam NÃO CONFERIDO (exit 3
+quando não há refutação). Duas situações seguras de laço não vazio na revisão
+anterior continuam conservadoramente refutadas. Isto é um verificador de um
+subset: não é uma prova geral da segurança de qualquer programa Nim; não
+desative checagens com base em casos não conferidos ou fora desse subset.
+
 ## Como rodar
 
 ```sh
