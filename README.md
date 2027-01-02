@@ -1,6 +1,6 @@
 # drnim-nim — prova antes de rodar, em Nim puro
 
-Fatias 1-13 (2026-12-30 a 2027-01-02), no estilo do torchnim: repo
+Fatias 1-15 (2026-12-30 a 2027-01-02), no estilo do torchnim: repo
 próprio, fatias pequenas testadas.
 
 ## A ideia em português claro
@@ -508,6 +508,39 @@ Nim 2.4.4, Z3 4.13.3), incluindo oráculos runtime. A revisão também
 repetiu os contraexemplos das fatias 10–13. Isto não prova término nem a
 segurança de construções não conferidas; preserva as limitações do subset.
 
+## O que a fatia 15 adicionou (1ª parte, testado, 2027-01-02)
+
+**Tupla/`pairs` sobre parâmetro**: `for (i, v) in pairs(a):`
+e `for i, v in pairs(a):`, com `a` parâmetro do proc, entram
+na prova — são a mesma semântica do enumerado da fatia 11
+(`0 <= i < a.len`, `v == a[i]`, faixa esquemática do
+`requires`/`assume` vale para `v`, sombreamento renomeado,
+zero voltas como caminho separado, `break`/`continue` da
+fatia 14 com o mesmo contexto). Sem faixa escrita, o
+overflow de `v + 1` refuta com contraexemplo; elemento
+específico (`a[0]`) não transfere faixa; atribuir a `i`/`v`
+apaga limite/faixa.
+
+Continua avisado (NÃO CONFERIDO, exit 3): **`for` sobre
+local** (inclusive `pairs(b)` com `b` local e local
+sombreando o parâmetro — sem modelo seguro de estado e
+aliasing, fica para a 2ª parte), `pairs` sobre tabela/
+expressão, `mpairs`, `items` com tupla, tupla de 3,
+desestruturação aninhada (`for (i, (lo, hi)) in pairs(a):`)
+e nome repetido. Semântica não coberta não vira prova.
+Limites de antes seguem: término do loop não é provado e
+nenhuma checagem é desligada sem prova.
+
+Resultado medido: `examples/fatia15_pairs.nim` **8/8
+provadas, 0 não conferidos, exit 0**;
+`examples/fatia15_pairs_errado.nim` **0/3, 3 refutadas com
+contraexemplo, exit 1** (sem faixa, zero voltas, atribuir
+ao índice). Suíte com **624 checks** verdes em debug e
+release (561 da revisão da fatia 14 + 63 novos, Nim 2.4.4,
+Z3 4.13.4 local), incluindo oráculos runtime de
+soma/busca/continue/zero voltas. Sem release.
+
+
 ## Como rodar
 
 ```sh
@@ -536,6 +569,8 @@ nim c -d:release -o:drnim_nim src/drnim_nim.nim
 ./drnim_nim examples/fatia13_for_elemento.nim        # 9 provadas, exit 0
 ./drnim_nim examples/fatia14_break_continue.nim      # 21 provadas, exit 0
 ./drnim_nim examples/fatia14_break_continue_errado.nim  # 3 refutadas, exit 1
+./drnim_nim examples/fatia15_pairs.nim        # 8 provadas, exit 0
+./drnim_nim examples/fatia15_pairs_errado.nim  # 3 refutadas, exit 1
 nim c -r --path:src tests/test_drnim_nim.nim
 nim c -d:release -r benchmarks/bench_soma_ponderada.nim
 ```
@@ -544,7 +579,7 @@ O Z3 é chamado como processo externo (SMT-LIB gerado). Caminho padrão:
 o `z3` do PATH; troque com
 `--z3=caminho` ou variável `DRNIM_Z3`.
 
-## Formato aceito (subset das fatias 1-14)
+## Formato aceito (subset das fatias 1-15)
 
 - `proc nome(params) {.requires: expressão, ensures: expressão.}` —
   `requires` vale dentro do corpo e é cobrado de quem chama; `ensures`
@@ -553,7 +588,10 @@ o `z3` do PATH; troque com
   (`let x = g()`).
 - Corpo com `for i in 0 ..< x.len:` (ou `..`), `for i, v in x:`
   enumerado com `x` parâmetro do proc (`0 <= i < x.len` e
-  `v == x[i]` no corpo), `for v in x:` só elemento com `x`
+  `v == x[i]` no corpo), `for (i, v) in pairs(x):` e
+  `for i, v in pairs(x):` com `x` parâmetro (mesma semântica
+  do enumerado; `for` sobre local continua não conferido),
+  `for v in x:` só elemento com `x`
   parâmetro do proc (a faixa esquemática de elemento do
   `requires`/`assume` vale para `v` no corpo; sem faixa, o
   overflow de `v + 1` refuta como no enumerado), `while cond:` com
@@ -631,5 +669,7 @@ o `z3` do PATH; troque com
 
 ## Próximas fatias (na ordem)
 
-1. Enumerado/elemento com desestruturação de tupla
-   (`for (lo, hi) in faixas:`) — hoje avisado como não conferido.
+1. `for` sobre local (2ª parte da fatia 15) — hoje avisado
+   como não conferido, até haver modelo seguro de estado e
+   aliasing. Desestruturação de tupla fora de `pairs(a)`
+   (`for (lo, hi) in faixas:`) também segue avisada.

@@ -110,6 +110,17 @@
 ## não a restabelece. Sobre não-parâmetro (local/tabela/
 ## expressão) e com desestruturação de tupla (`for (lo, hi) in
 ## faixas:`, `for i, (lo, hi) in faixas:`) continua avisado.
+## Fatia 15 (1ª parte): tupla/pairs sobre parâmetro —
+## `for (i, v) in pairs(a):` e `for i, v in pairs(a):`, com
+## `a` parâmetro do proc, são a mesma semântica do enumerado
+## da fatia 11 (0 <= i < a.len, v == a[i], faixa esquemática
+## vale para v, escopo/sombreamento, zero voltas, break/
+## continue da fatia 14) e entram na prova normalizados para
+## ele. `for` sobre local continua NÃO CONFERIDO (sem modelo
+## seguro de estado/aliasing), e pairs sobre local/tabela/
+## expressão, mpairs, items com tupla, tupla de 3 ou
+## desestruturação aninhada seguem avisados: semântica não
+## coberta não vira prova.
 
 import std/[os, osproc, strutils, tables, sets, sequtils, algorithm]
 
@@ -501,6 +512,41 @@ proc rangeOpAtTopLevel(rest: string): int =
       return i
     inc i
   -1
+
+proc parsePairsFor(line: string):
+    tuple[idx, elem, arr: string, ok: bool] =
+  ## Fatia 15: reconhece só as formas de pairs com semântica
+  ## idêntica ao enumerado da fatia 11:
+  ##   for (i, v) in pairs(a):
+  ##   for i, v in pairs(a):
+  ## nomes simples e distintos, vetor identificador simples.
+  ## Qualquer outra forma (tupla de 3, desestruturação
+  ## aninhada, pairs de expressão, mpairs/items) não casa e
+  ## continua avisada pelo uncheckedParts.
+  if not line.startsWith("for ") or not line.endsWith(":"):
+    return
+  let inIdx = line.find(" in ")
+  if inIdx < 0: return
+  var varPart = line[4..<inIdx].strip()
+  if varPart.startsWith("(") and varPart.endsWith(")"):
+    varPart = varPart[1..^2].strip()
+  let nomes = varPart.split(',').mapIt(it.strip())
+  if nomes.len != 2: return
+  for n in nomes:
+    if n.len == 0 or not (n[0].isAlphaAscii or n[0] == '_') or
+       not n.allCharsInSet(Letters + Digits + {'_'}) or
+       n in ["result", "pairs", "mpairs", "items", "for", "in"]:
+      return
+  if nomes[0] == nomes[1]: return
+  let rest = line[inIdx + 4 .. ^2].strip()  # sem o ':' final
+  if not rest.startsWith("pairs(") or not rest.endsWith(")"):
+    return
+  let arr = rest[6..^2].strip()
+  if arr.len == 0 or not (arr[0].isAlphaAscii or arr[0] == '_') or
+     not arr.allCharsInSet(Letters + Digits + {'_'}) or
+     arr in ["result", "pairs", "mpairs", "items"]:
+    return
+  (nomes[0], nomes[1], arr, true)
 
 proc elemRangeFacts(sourceFacts: seq[string], arr, elem: string,
                     bannedIdx: seq[string],
@@ -1042,6 +1088,16 @@ proc scopeForNames(p: var ProcInfo) =
   type Binding = tuple[indent: int, isFor: bool, name, alias: string]
   var bindings: seq[Binding] = @[]
   for bl in p.body.mitems:
+    # fatia 15: pairs(a) com tupla é o enumerado da fatia 11;
+    # normaliza antes do escopo para sombreamento/renomeação
+    # e toda a semântica (zero voltas, break/continue) serem
+    # exatamente as já provadas. Se `a` não for parâmetro (ou
+    # estiver sombreado por local), o enumerado normalizado
+    # não gera fato e o uncheckedParts avisa.
+    let pf = parsePairsFor(bl.text)
+    if pf.ok:
+      bl.text = "for " & pf.idx & ", " & pf.elem & " in " &
+                pf.arr & ":"
     while bindings.len > 0 and (bl.indent < bindings[^1].indent or
         (bindings[^1].isFor and bl.indent == bindings[^1].indent)):
       discard bindings.pop()
@@ -2335,6 +2391,13 @@ proc uncheckedParts*(src: string): seq[string] =
               if callee.ensures.len == 0 or name == procName or
                  argCount != callee.params.len:
                 uncoveredCall = name
+          elif name in ["pairs", "mpairs", "items"] and
+               code.strip().startsWith("for "):
+            # iterador na linha do for: quem avisa forma não
+            # coberta é a conferência do próprio for (fatia 15:
+            # só pairs(a) sobre parâmetro entra; o resto avisa
+            # uma vez, sem duplicar como chamada desconhecida)
+            discard
           elif name notin ["echo", "requires", "ensures", "invariant",
                            "assume", "if", "elif", "while", "for",
                            "return", "not", "and", "or"]:
@@ -2584,17 +2647,28 @@ proc uncheckedParts*(src: string): seq[string] =
           # quando `a` é parâmetro do proc (no subset,
           # openArray/seq de int: i é índice, v é a[i]).
           # Tabela/local/desestruturação continua avisado.
+          # Fatia 15: `for (i, v) in pairs(a):` e
+          # `for i, v in pairs(a):` com `a` parâmetro (não
+          # sombreado por local) são o mesmo enumerado.
+          # pairs sobre local/tabela/expressão, mpairs,
+          # items com tupla e tupla de 3 continuam avisados;
+          # `for` sobre local segue NÃO CONFERIDO.
           let nomes = varPart.split(',')
-          okFor = nomes.len == 2 and
+          let pf = parsePairsFor(line)
+          let pfIsParam = pf.ok and procName in byName and
+            pf.arr in byName[procName].params and
+            pf.arr notin localsU.mapIt(it.name)
+          okFor = (nomes.len == 2 and
             nomes.allIt(it.strip().len > 0 and
               it.strip().allCharsInSet(
                 Letters + Digits + {'_'})) and
-            alvoIsParam
+            alvoIsParam) or pfIsParam
       if not okFor:
         warn(lineNo, "`for` fora do formato conferido " &
-             "(`for i in A ..< B:`, `for i, v in a:` ou " &
-             "`for v in a:` com `a` parâmetro): elemento/" &
-             "índice do loop não é garantido", trecho)
+             "(`for i in A ..< B:`, `for i, v in a:`, " &
+             "`for v in a:` ou `for (i, v) in pairs(a):` " &
+             "com `a` parâmetro): elemento/índice do loop " &
+             "não é garantido", trecho)
       stack.add (indent, "for", 0)
     elif fw == "while":
       # fatia 12: while dentro de while/if/for enxerga o

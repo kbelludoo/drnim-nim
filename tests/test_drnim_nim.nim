@@ -1,4 +1,4 @@
-## Testes das fatias 1-14 do drnim-nim.
+## Testes das fatias 1-15 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -2060,4 +2060,232 @@ check(runtimeNestedBreakInvalidInvariant([0]) == 1,
 check(runtimeNestedNormalExit([0]) == 1 and
       runtimeNestedNormalExit(emptyLoopFixture) == 0,
       "oraculo runtime: while interno sem break termina normalmente")
+# Fatia 15 (1a parte): tupla/pairs sobre parametro.
+# `for (i, v) in pairs(a):` e `for i, v in pairs(a):` com
+# `a` parametro sao o enumerado da fatia 11. `for` sobre
+# local continua NAO CONFERIDO; pairs sobre local/tabela/
+# expressao, mpairs, items com tupla, tupla de 3 e
+# desestruturacao aninhada seguem avisados.
+let f15 = obligations(readFile("examples/fatia15_pairs.nim"))
+check(f15.len == 8, "fatia15 exemplo gera 8 obrigacoes")
+var f15Provadas = 0
+for ob in f15:
+  if checkWithZ3(ob, z3).proved: inc f15Provadas
+check(f15Provadas == 8, "fatia15: 8/8 provadas (pairs)")
+check(uncheckedParts(
+        readFile("examples/fatia15_pairs.nim")).len == 0,
+      "fatia15: sem nao-conferido")
+let f15e = obligations(
+  readFile("examples/fatia15_pairs_errado.nim"))
+check(f15e.len == 3, "fatia15 errado gera 3 obrigacoes")
+var f15eProvadas = 0
+for ob in f15e:
+  if checkWithZ3(ob, z3).proved: inc f15eProvadas
+check(f15eProvadas == 0, "fatia15 errado: 0/3 provadas")
+check(uncheckedParts(
+        readFile("examples/fatia15_pairs_errado.nim")).len == 0,
+      "fatia15 errado: sem nao-conferido")
+
+checkFor("""
+proc le(a: openArray[int]) {.requires: a[k] >= 0 and a[k] <= 1000.} =
+  for (i, v) in pairs(a):
+    echo v + 1
+    discard a[i]
+""", [true, true], "pairs com faixa prova elemento e indice")
+checkFor("""
+proc le(a: openArray[int]) =
+  for (i, v) in pairs(a):
+    echo v + 1
+""", [false], "pairs sem faixa refuta overflow")
+checkFor("""
+proc le(a: openArray[int]): int =
+  for (i, v) in pairs(a):
+    if v == a[i]:
+      result = 1
+    else:
+      result = 0
+""", [true], "pairs: v == a[i] com indice garantido")
+checkFor("""
+proc le(a: openArray[int]) {.requires: a[0] <= 1000.} =
+  for (i, v) in pairs(a):
+    echo v + 1
+""", [false], "pairs: elemento especifico nao transfere faixa")
+checkFor("""
+proc le(a: openArray[int]) =
+  for (i, v) in pairs(a):
+    {.assume: a[k] >= 0 and a[k] <= 1000.}
+    echo v * 2
+""", [true], "pairs: faixa no assume dentro do loop")
+# sombra: requires do parametro i/v nao vale dentro, volta depois
+checkFor("""
+proc parametro(i: int, a: openArray[int]) {.requires: i > 0.} =
+  for (i, v) in pairs(a):
+    discard 10 div i
+  discard 10 div i
+""", [false, true], "pairs sombreia parametro i e restaura")
+checkFor("""
+proc parametro(v: int, a: openArray[int]) {.requires: v > 0.} =
+  for (i, v) in pairs(a):
+    discard 10 div v
+  discard 10 div v
+""", [false, true], "pairs sombreia parametro v e restaura")
+# zero voltas: corpo/break nao cobre o caminho vazio
+checkFor("""
+proc f(a: openArray[int]): int {.ensures: result > 0.} =
+  result = -1
+  for (i, v) in pairs(a):
+    result = 1
+    break
+""", [false], "pairs: break nao cobre zero voltas")
+checkFor("""
+proc f(a: openArray[int], t: int): int {.ensures: result > 0.} =
+  result = -1
+  if t == 0:
+    for (i, v) in pairs(a):
+      return 1
+  else:
+    return 1
+""", [true, true, false],
+  "pairs: retorno em loop vazio nao cobre if externo")
+# break/continue dentro de pairs com contexto da fatia 14
+checkFor("""
+proc busca(a: openArray[int]): int {.ensures: result >= -1.} =
+  result = -1
+  for (i, v) in pairs(a):
+    if v == 0:
+      break
+    discard a[i]
+""", [true, true, true], "pairs: break com caminho de ensures")
+checkFor("""
+proc guarda(a: openArray[int], n: int) =
+  for (i, v) in pairs(a):
+    if n == 0:
+      continue
+    discard 10 div n
+""", [true], "pairs: guarda que sai por continue")
+checkFor("""
+proc guarda(a: openArray[int], n: int) =
+  for (i, v) in pairs(a):
+    if n == 0:
+      break
+    discard 10 div n
+""", [true], "pairs: guarda que sai por break")
+# atribuir a i/v apaga limite/faixa
+checkFor("""
+proc le(a: openArray[int]) {.requires: a.len <= 1000 and a[k] >= 0 and a[k] <= 1000.} =
+  for (i, v) in pairs(a):
+    i = 9999
+    discard a[i]
+    v = 9223372036854775807
+    echo v + 1
+""", [false, false], "pairs: atribuir a i/v apaga limite e faixa")
+# aninhado e dentro de while com invariante
+checkFor("""
+proc matriz(a, b: openArray[int]) {.requires: a[k] >= 0 and a[k] <= 1000 and b[m] >= 0 and b[m] <= 1000.} =
+  for (i, v) in pairs(a):
+    for (j, w) in pairs(b):
+      echo v + w
+""", [true], "pairs dentro de pairs")
+checkFor("""
+proc acumula(a: openArray[int]) {.requires: a.len <= 10000 and a[i] >= 0 and a[i] <= 1000.} =
+  var total = 0
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len and total >= 0 and total <= i * 1000.}
+    for (j, v) in pairs(a):
+      echo total + v
+    total += a[i]
+    inc i
+""", [true, true, true, true, true, true],
+  "pairs dentro de while enxerga invariante")
+# fora do escopo: avisado, um aviso so, sem prova declarada
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  var b = a
+  for (i, v) in pairs(b):
+    result = v
+""").len == 1, "pairs sobre local avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  var b = a
+  for v in b:
+    result = v
+""").len == 1, "for elemento sobre local segue avisado")
+let sombraLocalPairs = """
+proc le(a: openArray[int]) {.requires: a[k] >= 0 and a[k] <= 1000.} =
+  var a = 1
+  for (i, v) in pairs(a):
+    echo v + 1
+"""
+check(uncheckedParts(sombraLocalPairs).len == 1 and
+      not checkWithZ3(obligations(sombraLocalPairs)[0], z3).proved,
+      "pairs com local sombreando parametro: avisado e nao prova")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, v, w) in pairs(a):
+    result = v
+""").len == 1, "tupla de 3 em pairs avisada")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, v) in mpairs(a):
+    result = v
+""").len == 1, "mpairs avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, v) in items(a):
+    result = v
+""").len == 1, "items com tupla avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, v) in pairs(a[0 .. 1]):
+    result = v
+""").len == 1, "pairs sobre expressao avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, (lo, hi)) in pairs(a):
+    result = i
+""").len >= 1, "desestruturacao aninhada em pairs avisada")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, v) in pairs(b):
+    result = v
+""").len == 1, "pairs sobre nao-parametro avisado")
+check(uncheckedParts("""
+proc le(a: openArray[int]): int =
+  for (i, i) in pairs(a):
+    result = i
+""").len == 1, "pairs com nome repetido avisado")
+# Oraculos runtime da fatia 15: mesmos corpos, sem pragmas.
+proc runtimePairsSoma(a: openArray[int]): int =
+  for (i, v) in pairs(a):
+    result += v + i
+proc runtimePairsZero(a: openArray[int]): int =
+  result = -1
+  for (i, v) in pairs(a):
+    result = 1
+    break
+proc runtimePairsBusca(a: openArray[int]): int =
+  result = -1
+  for (i, v) in pairs(a):
+    if v == 0:
+      result = i
+      break
+proc runtimePairsContinue(a: openArray[int]): int =
+  for (i, v) in pairs(a):
+    if v == 0:
+      continue
+    result += v
+check(runtimePairsSoma([10, 20, 30]) == 63 and
+      runtimePairsSoma(emptyLoopFixture) == 0,
+      "oraculo runtime: pairs soma indice e elemento")
+check(runtimePairsZero(emptyLoopFixture) == -1 and
+      runtimePairsZero([9]) == 1,
+      "oraculo runtime: pairs break nao cobre zero voltas")
+check(runtimePairsBusca([3, 0, 5]) == 1 and
+      runtimePairsBusca([3, 5]) == -1 and
+      runtimePairsBusca(emptyLoopFixture) == -1,
+      "oraculo runtime: pairs busca com break")
+check(runtimePairsContinue([1, 0, 2, 0, 3]) == 6,
+      "oraculo runtime: pairs continue pulando zero")
+
 echo "OK total ", checks, " checks"
