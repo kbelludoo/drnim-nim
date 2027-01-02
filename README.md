@@ -742,3 +742,5 @@ o `z3` do PATH; troque com
    conferido, até haver modelo seguro de estado e aliasing.
    Desestruturação de tupla fora de `pairs(a)`
    (`for (lo, hi) in faixas:`) também segue avisada.
+
+A revisão da fatia 15b só modela o literal quando a origem dos tipos e dos operadores de comprimento, construção, indexação e iteração não é ambígua no subconjunto textual. Módulos com imports, outras declarações de topo ou nomes potencialmente sobrecarregados ficam explicitamente NÃO CONFERIDO para o literal. Exemplo reproduzido em Nim 2.4.4: uma sobrecarga de len(seq[int]) pode retornar 7 para um literal de três elementos; o verificador não deve assumir 3 nesse caso. A limitação é conservadora; o verificador não faz resolução semântica de nomes do compilador.
