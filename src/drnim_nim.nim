@@ -745,6 +745,10 @@ proc processMaint(lines: seq[BodyLine], initial: seq[MaintPath],
     if line.startsWith("for ") or line.startsWith("while "):
       let body = collectBlock(lines, idx, bl.indent)
       let modVars = modifiedIn(body)
+      # Fatia 14: um break pode sair enquanto a condição ainda vale.
+      # Na dúvida (inclusive break de loop mais interno), não usar
+      # a condição negada como fato na saída deste while.
+      let mayBreak = body.anyIt(mentionsVar(it.text, "break"))
       var cond, invariant = ""
       if line.startsWith("while "):
         (cond, invariant) = parseWhileLine(line)
@@ -754,12 +758,13 @@ proc processMaint(lines: seq[BodyLine], initial: seq[MaintPath],
         for v in modVars:
           path.subs[v] = maintFresh(counter, bl.lineNo, v)
         if line.startsWith("while "):
-          # na saída do loop interno vale o invariante dele e a
-          # condição negada, com os valores de saída (havoc nas
-          # variáveis mudadas, expressão corrente nas demais)
+          # Na saída do loop interno vale o invariante dele; a
+          # condição negada só vale quando não há saída por break.
+          # Valores de saída: havoc nas variáveis mudadas.
           if invariant.len > 0:
             path.facts.add substitute(invariant, path.subs)
-          path.facts.add substitute("not (" & cond & ")", path.subs)
+          if not mayBreak:
+            path.facts.add substitute("not (" & cond & ")", path.subs)
       continue
     if line.startsWith("return ") or line == "return":
       for path in result.mitems:
