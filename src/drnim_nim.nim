@@ -632,8 +632,12 @@ proc updateOf(line: string): tuple[target, newExpr: string, ok: bool] =
 
 const UnsupportedStmts = ["case", "try", "except", "finally", "template",
   "macro", "iterator", "method", "converter", "defer", "block", "when",
-  "asm", "raise", "yield", "break", "continue", "object", "enum",
+  "asm", "raise", "yield", "object", "enum",
   "tuple", "concept", "static", "addr", "cast"]
+# fatia 14: break/continue sem rótulo, dentro de while/for (só
+# if entre eles e o loop), entram na prova. Fora de loop, com
+# rótulo ou dentro de construção não modelada (block/case/try)
+# continuam NÃO CONFERIDO no uncheckedParts.
 
 type
   BodyLine = tuple[lineNo: int, indent: int, text: string]
@@ -1123,6 +1127,17 @@ proc obligations*(src: string): seq[Obligation] =
       assign: seq[EnsPath]    # result = expr por ramo
       hasElse: bool
       returned: seq[string]   # rótulos de ramo com return
+      exited: seq[string]     # fatia 14: ramo com break/continue
+      loopsAtEntry: int       # loops abertos quando o if abriu
+      modifiedByLabel: Table[string, seq[string]]
+      # contexto de fora na entrada do if: atribuição num ramo
+      # que sai (break/continue/return) não executou no caminho
+      # que chega depois do if, então o pedaço de contexto que
+      # ela apagou volta no fechamento (fatia 14)
+      savedBranchCtx: seq[seq[string]]
+      savedLoopCtx: seq[seq[string]]
+      savedWhileCtx: seq[seq[string]]
+      savedBaseFacts: seq[string]
       ctx: seq[string]        # contexto do ramo corrente
     type LoopState = object
       indent: int
@@ -1163,6 +1178,18 @@ proc obligations*(src: string): seq[Obligation] =
     # parâmetro e não entra na prova (o uncheckedParts avisa).
     # Sai da lista ao dedentar abaixo da declaração.
     var localsDeclared: seq[tuple[name: string, indent: int]] = @[]
+    # fatia 14: código morto depois de break/continue no mesmo
+    # bloco não executa: não emite obrigação, não muda fato,
+    # resultExpr nem caminho de ensures (return depois de
+    # break não cobre ramo nenhum). A região morta vai até
+    # dedentar abaixo da indentação do break/continue;
+    # elif/else de if aberto dentro dela continua morto.
+    var deadIndent = -1
+    var deadBlocks: seq[int] = @[]
+    # blocos de construção fora do subset abertos (case/block/
+    # try...): break dentro deles não é o break do loop no
+    # subset, então não marca guarda nem entra sem aviso
+    var otherBlocks: seq[int] = @[]
 
     template loopCtxAll(): seq[string] =
       ## limites de todos os for abertos; variável sombreada pelo
@@ -1412,6 +1439,44 @@ proc obligations*(src: string): seq[Obligation] =
         discard branches.pop()
         facts = br.preFacts
         for m in br.modified: facts.dropFactsAbout(m)
+        # fatia 14: contexto de fora volta ao da entrada do if,
+        # menos pedaços sobre variável mudada num ramo que
+        # SOBREVIVE (chega depois do if). Mudança em ramo que
+        # saiu por break/continue/return não executou no
+        # caminho sobrevivente: `inc i; continue` não apaga o
+        # invariante pras linhas depois do if. Sem sobrevivente
+        # (todos os ramos saíram), apaga tudo que foi mudado.
+        block:
+          let goneAll = br.returned & br.exited
+          var leavesAll = @["if"]
+          if br.conds.len > 1: leavesAll.add "elif"
+          if br.hasElse: leavesAll.add "else"
+          var survivorVars: seq[string] = @[]
+          var hasSurvivor = not br.hasElse
+          for leaf in leavesAll:
+            if leaf notin goneAll:
+              hasSurvivor = true
+              for v in br.modifiedByLabel.getOrDefault(leaf):
+                if v notin survivorVars: survivorVars.add v
+          let filterVars = if hasSurvivor: survivorVars
+                           else: br.modified
+          for i in 0 ..< min(br.savedBranchCtx.len, branches.len):
+            branches[i].ctx = br.savedBranchCtx[i]
+            for m in filterVars:
+              branches[i].ctx =
+                withoutMentioning(branches[i].ctx, m)
+          for i in 0 ..< min(br.savedLoopCtx.len, loops.len):
+            loops[i].ctx = br.savedLoopCtx[i]
+            for m in filterVars:
+              loops[i].ctx = withoutMentioning(loops[i].ctx, m)
+          for i in 0 ..< min(br.savedWhileCtx.len, whiles.len):
+            whiles[i].ctx = br.savedWhileCtx[i]
+            for m in filterVars:
+              whiles[i].ctx = withoutMentioning(whiles[i].ctx, m)
+          baseFacts = br.savedBaseFacts
+          for m in filterVars:
+            baseFacts = withoutMentioning(baseFacts, m,
+                                         outsideOnly = true)
         # guarda com return: o que vale em TODOS os caminhos que
         # sobrevivem ao if/else vira fato pras linhas seguintes
         # (fatia 9). Fatia 12: vale também dentro de for/while —
@@ -1420,14 +1485,21 @@ proc obligations*(src: string): seq[Obligation] =
         # seguintes da mesma volta/ramo, nunca depois do loop
         # nem o topo da volta seguinte (a guarda é relida antes
         # do uso em cada volta).
-        if br.returned.len > 0 and br.conds.len > 0:
+        # fatia 14: ramo que sai por break/continue também não
+        # alcança a linha depois do if (na mesma volta), então
+        # a negação da guarda vale ali igual ao return. Isso
+        # NÃO cobre o ensures: break/continue não devolvem
+        # valor, o caminho de zero voltas e o de saída normal
+        # continuam conferidos separadamente.
+        let gone = br.returned & br.exited
+        if gone.len > 0 and br.conds.len > 0:
           var survivors: seq[seq[string]] = @[]
-          if "if" notin br.returned:
+          if "if" notin gone:
             survivors.add @[br.conds[0]]
-          if br.conds.len > 1 and "elif" notin br.returned:
+          if br.conds.len > 1 and "elif" notin gone:
             survivors.add @["not (" & br.conds[0] & ")",
                             br.conds[1]]
-          if br.hasElse and "else" notin br.returned:
+          if br.hasElse and "else" notin gone:
             survivors.add br.conds.mapIt("not (" & it & ")")
           if not br.hasElse:
             survivors.add br.conds.mapIt("not (" & it & ")")
@@ -1553,6 +1625,8 @@ proc obligations*(src: string): seq[Obligation] =
       if mok:
         for b in branches.mitems:
           if mt notin b.modified: b.modified.add mt
+          if mt notin b.modifiedByLabel.getOrDefault(b.label):
+            b.modifiedByLabel.mgetOrPut(b.label, @[]).add mt
           b.ctx = withoutMentioning(b.ctx, mt)
         for l in loops.mitems:
           if mt notin l.modified: l.modified.add mt
@@ -1568,14 +1642,47 @@ proc obligations*(src: string): seq[Obligation] =
       let (lineNo, indent, line) = p.body[bi]
       inc bi
       localsDeclared = localsDeclared.filterIt(it.indent <= indent)
+      if deadIndent >= 0:
+        if indent < deadIndent:
+          deadIndent = -1
+          deadBlocks = @[]
+        elif (line.startsWith("elif ") or line.startsWith("else")) and
+             indent notin deadBlocks:
+          # else/elif do if vivo dono do ramo do break: vivo
+          deadIndent = -1
+          deadBlocks = @[]
+        else:
+          if line.endsWith(":"):
+            var di = 0
+            while di < line.len and
+                  (line[di].isAlphaNumeric or line[di] == '_'):
+              inc di
+            let dfw = line[0..<di]
+            if dfw in ["if", "for", "while"] or
+               dfw in UnsupportedStmts:
+              deadBlocks.add indent
+          continue
+      otherBlocks = otherBlocks.filterIt(it < indent)
       if line.startsWith("elif ") or line.startsWith("else"):
         # fecha blocos mais fundos que o else (if/for de dentro do
         # ramo anterior); o if dono do else é o do topo da pilha
         closeContexts(indent, false)
         if branches.len > 0 and branches[^1].indent == indent:
           # else/elif: vale a negação das condições anteriores,
-          # junto do contexto dos blocos de fora
+          # junto do contexto dos blocos de fora. O ramo
+          # anterior não executou neste caminho: contexto de
+          # fora volta ao da entrada do if (fatia 14).
           facts = branches[^1].preFacts
+          block:
+            let brE = branches[^1]
+            for i in 0 ..< min(brE.savedBranchCtx.len,
+                               branches.len - 1):
+              branches[i].ctx = brE.savedBranchCtx[i]
+            for i in 0 ..< min(brE.savedLoopCtx.len, loops.len):
+              loops[i].ctx = brE.savedLoopCtx[i]
+            for i in 0 ..< min(brE.savedWhileCtx.len, whiles.len):
+              whiles[i].ctx = brE.savedWhileCtx[i]
+            baseFacts = brE.savedBaseFacts
           let negs = branches[^1].conds.mapIt("not (" & it & ")")
           if line.startsWith("elif "):
             let cond = line[5..^1].strip(chars = {':', ' '})
@@ -1845,9 +1952,15 @@ proc obligations*(src: string): seq[Obligation] =
         inBranchNow = false
         emitLine(lineNo, cond, baseFacts & facts & loopCtxAll() &
                  branchCtxAll() & whileCtxAll(), false)
+        let (sbCtx, slCtx, swCtx) = snapshotCtx()
         branches.add BranchState(indent: indent, conds: @[cond],
           label: "if", preFacts: facts, modified: @[], assign: @[],
-          hasElse: false, returned: @[], ctx: @[cond])
+          hasElse: false, returned: @[], exited: @[],
+          loopsAtEntry: loops.len + whiles.len,
+          modifiedByLabel: initTable[string, seq[string]](),
+          savedBranchCtx: sbCtx, savedLoopCtx: slCtx,
+          savedWhileCtx: swCtx, savedBaseFacts: baseFacts,
+          ctx: @[cond])
         continue
       inBranchNow = branches.len > 0
       if line.startsWith("{.invariant:"):
@@ -1885,6 +1998,65 @@ proc obligations*(src: string): seq[Obligation] =
                                     l.elemVar, bannedAssume,
                                     false):
               if f notin facts: facts.add f
+        continue
+      if line == "break" or line == "continue" or
+         line.startsWith("break ") or line.startsWith("continue "):
+        # fatia 14: break/continue sem rótulo dentro de loop.
+        # A manutenção do invariante (processMaint) já encerra
+        # o caminho no ponto do break/continue com obrigação
+        # de o invariante valer ali; aqui entram a guarda
+        # (ramo que sai não alcança depois do if), o caminho
+        # de ensures da saída por break e o código morto.
+        # Fora de loop, com rótulo ou dentro de construção
+        # não modelada, o uncheckedParts avisa (exit 3) e
+        # nada aqui marca guarda.
+        let plain = line == "break" or line == "continue"
+        let inLoop = loops.len + whiles.len > 0
+        var inOther = false
+        for ob in otherBlocks:
+          let loopIndent = max(
+            if loops.len > 0: loops[^1].indent else: -1,
+            if whiles.len > 0: whiles[^1].indent else: -1)
+          if ob > loopIndent: inOther = true
+        if plain and inLoop and not inOther:
+          if branches.len > 0 and
+             loops.len + whiles.len ==
+               branches[^1].loopsAtEntry and
+             branches[^1].label notin branches[^1].exited:
+            # break/continue direto no ramo (sem loop novo
+            # entre o if e ele): quem chega depois do if, na
+            # mesma volta, não tomou este ramo. Break dentro
+            # de for/while interno só sai daquele loop e não
+            # marca o ramo de fora.
+            var otherDeeper = false
+            for ob in otherBlocks:
+              if ob > branches[^1].indent: otherDeeper = true
+            if not otherDeeper:
+              branches[^1].exited.add branches[^1].label
+          if line == "break" and resultExpr.len > 0 and
+             findCalls(resultExpr, byName, p.name).len == 0:
+            # caminho de saída por break no ensures, com o
+            # contexto do ponto do break (condição do if,
+            # invariante) — separado do caminho de zero voltas
+            # e do de saída normal, que seguem no fallthrough.
+            # Só quando result não foi mudado dentro de bloco
+            # aberto: aí o valor corrente é o resultExpr e a
+            # atribuição dentro do loop já virou caminho
+            # próprio com o contexto dela.
+            var resultTouched = false
+            for b in branches:
+              if "result" in b.modified: resultTouched = true
+            for l in loops:
+              if "result" in l.modified: resultTouched = true
+            for w in whiles:
+              if "result" in w.modified: resultTouched = true
+            if not resultTouched:
+              ensuresPaths.add ("break", "break", resultExpr,
+                                baseFacts & facts &
+                                branchCtxAll() & loopCtxAll() &
+                                whileCtxAll())
+        deadIndent = indent
+        deadBlocks = @[]
         continue
       if line.startsWith("return "):
         let expr = line[7..^1].strip()
@@ -1927,6 +2099,13 @@ proc obligations*(src: string): seq[Obligation] =
         else:
           ensuresPaths = ensuresPaths.filterIt(it.kind == "return")
           branchCovered = false
+      block:
+        var oi = 0
+        while oi < line.len and
+              (line[oi].isAlphaNumeric or line[oi] == '_'):
+          inc oi
+        if line[0..<oi] in UnsupportedStmts and line.endsWith(":"):
+          otherBlocks.add indent
       emitLine(lineNo, line, baseFacts & facts & loopCtxAll() &
                branchCtxAll() & whileCtxAll(), true)
       trackUpdate(line)
@@ -2327,6 +2506,28 @@ proc uncheckedParts*(src: string): seq[string] =
              "não é conferida como parte da conta", trecho)
     prevBodyCode = code
 
+    if fw in ["break", "continue"]:
+      # fatia 14: sem rótulo e com só `if` entre ele e o
+      # while/for mais interno, entra na prova. Fora de loop,
+      # com rótulo ou dentro de construção não modelada
+      # (block/case/try: lá o break sai daquela construção,
+      # não necessariamente do loop) continua avisado.
+      if line != fw:
+        warn(lineNo, "`" & fw & "` com rótulo fora do subset, " &
+             "não conferido", trecho)
+      else:
+        var inLoop = false
+        for bi in countdown(stack.len - 1, 0):
+          if stack[bi].kind == "if":
+            continue
+          if stack[bi].kind in ["for", "while"]:
+            inLoop = true
+          break
+        if not inLoop:
+          warn(lineNo, "`" & fw & "` fora de loop ou dentro " &
+               "de construção não modelada, não conferido",
+               trecho)
+      continue
     if fw in UnsupportedStmts:
       warn(lineNo, "`" & fw & "` fora do subset, não conferido", trecho)
       if line.endsWith(":") or fw == "case":

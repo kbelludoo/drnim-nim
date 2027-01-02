@@ -1,4 +1,4 @@
-## Testes das fatias 1-13 do drnim-nim.
+## Testes das fatias 1-14 do drnim-nim.
 ## Rodar da raiz do projeto:
 ##   nim c -r --path:src tests/test_drnim_nim.nim
 import std/[strutils]
@@ -453,11 +453,10 @@ proc usa(p: int): int =
       "campo de objeto avisado")
 check(warnsAbout("""
 proc usa(n: int): int =
-  while n > 0:
-    break
+  break
   result = n
 """, "`break`"),
-      "break avisado")
+      "break fora de loop avisado (fatia 14)")
 check(warnsAbout("""
 proc generico[T](x: T): T =
   result = x
@@ -1812,4 +1811,178 @@ try:
 except OverflowDefect:
   nestedHiddenOverflow = true
 check(nestedHiddenOverflow, "oraculo runtime: conta aninhada em argumento estoura")
+
+# Fatia 14: break/continue com contexto. Guarda que sai por
+# break/continue vale depois do if na mesma volta; caminho de
+# zero voltas continua separado; codigo depois de break nao
+# executa; invariante vale no ponto do break/continue.
+checkFor(readFile("examples/fatia14_break_continue.nim"),
+  [true, true, true, true, true, true, true, true, true, true,
+   true, true, true, true, true, true, true, true, true, true,
+   true],
+  "fatia14 exemplo inteiro (busca/soma/guarda)")
+checkFor(readFile("examples/fatia14_break_continue_errado.nim"),
+  [true, true, true, true, true, false, true, true, false, true,
+   true, true, true, true, true, true, true, false],
+  "fatia14 errado: ensures do break, invariante no continue e zero voltas refutam")
+checkFor("""
+proc f(a: openArray[int], i: int): int {.requires: i < a.len.} =
+  var j = 0
+  while j < a.len:
+    {.invariant: j >= 0 and j <= a.len.}
+    inc j
+    if i < 0:
+      continue
+    result = a[i]
+""", [true, true, true, true, true],
+  "guarda com continue prova indice depois do if")
+checkFor("""
+proc f(a: openArray[int], i: int): int {.requires: i < a.len.} =
+  var j = 0
+  while j < a.len:
+    {.invariant: j >= 0 and j <= a.len.}
+    if i >= 0:
+      result = a[i]
+    else:
+      break
+    inc j
+""", [true, true, true, true, true],
+  "break no else mantem invariante depois do if")
+checkFor("""
+proc f(a: openArray[int]): int {.ensures: result > 0.} =
+  result = 1
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    break
+    result = -999
+    inc i
+""", [true, true, true],
+  "codigo depois de break nao executa nem muda ensures")
+checkFor("""
+proc f(a: openArray[int], c: int): int {.ensures: result > 0.} =
+  result = -1
+  var i = 0
+  while i < a.len:
+    {.invariant: i >= 0 and i <= a.len.}
+    if c == 0:
+      result = -2
+      break
+      return 1
+    inc i
+""", [true, true, true, true, false, false],
+  "return depois de break nao cobre ramo nem ensures")
+checkFor("""
+proc f(a: openArray[int], i: int): int {.requires: i < a.len.} =
+  if i < 0:
+    for j in 0 ..< a.len:
+      break
+  result = a[i]
+""", [false],
+  "break de for interno nao vaza guarda externa")
+checkFor("""
+proc f(a: openArray[int]): int {.ensures: result > 0.} =
+  var x = -1
+  var j = 0
+  while j < a.len:
+    {.invariant: j >= 0 and j <= a.len.}
+    if a[j] == 0:
+      x = 1
+      inc j
+      continue
+    inc j
+  result = x
+""", [true, true, true, true, true, true, false],
+  "fato de antes do continue nao vaza pra depois do loop")
+checkFor("""
+proc f(a: openArray[int], i: int): int {.requires: i >= 0 and i < a.len, ensures: result >= 0 and result < a.len.} =
+  result = i
+  var j = 0
+  while j < a.len:
+    {.invariant: j >= 0 and j <= a.len.}
+    if a[j] == 0:
+      break
+    inc j
+""", [true, true, true, true, true, true, true],
+  "caminho de saida por break no ensures com contexto do break")
+checkFor("""
+proc busca(a: openArray[int]): int {.ensures: result >= -1 and result < a.len.} =
+  result = -1
+  for i in 0 ..< a.len:
+    if a[i] == 0:
+      result = i
+      break
+""", [true, false],
+  "result em for com break segue conservador no ensures")
+checkFor("""
+proc f(a: openArray[int]): int {.ensures: result == 0.} =
+  result = 0
+  for i in 0 ..< a.len:
+    for j in 0 ..< a.len:
+      if a[j] == 0:
+        break
+      discard a[i]
+""", [true, true, true, true],
+  "break aninhado sai so do loop interno")
+check(not warnsAbout("""
+proc f(n: int): int =
+  while n > 0:
+    break
+  result = n
+""", "`break`"), "break em while sem aviso (fatia 14)")
+check(not warnsAbout("""
+proc f(a: openArray[int]) =
+  for i in 0 ..< a.len:
+    continue
+""", "`continue`"), "continue em for sem aviso (fatia 14)")
+check(warnsAbout("""
+proc f(a: openArray[int]) =
+  for i in 0 ..< a.len:
+    break externo
+""", "com rótulo"), "break com rotulo avisado")
+check(warnsAbout("""
+proc f(n: int): int =
+  continue
+  result = n
+""", "fora de loop"), "continue fora de loop avisado")
+check(warnsAbout("""
+proc f(a: openArray[int]) =
+  for i in 0 ..< a.len:
+    block:
+      break
+""", "não modelada"), "break dentro de block avisado")
+
+# Oraculos runtime da fatia 14: mesmos corpos, sem pragmas.
+proc runtimeBusca(a: openArray[int]): int =
+  result = -1
+  var i = 0
+  while i < a.len:
+    if a[i] == 0:
+      result = i
+      break
+    inc i
+proc runtimeSoma(a: openArray[int]): int =
+  var total = 0
+  var i = 0
+  while i < a.len:
+    if a[i] == 0:
+      inc i
+      continue
+    total += a[i]
+    inc i
+  result = total
+proc runtimeZeroVoltas(a: openArray[int]): int =
+  result = -1
+  var j = 0
+  while j < a.len:
+    result = 1
+    break
+check(runtimeBusca([3, 0, 5]) == 1 and runtimeBusca([3, 5]) == -1 and
+      runtimeBusca(emptyLoopFixture) == -1,
+      "oraculo runtime: busca com break e zero voltas")
+check(runtimeSoma([1, 0, 2, 0, 3]) == 6,
+      "oraculo runtime: soma com continue pulando zero")
+check(runtimeZeroVoltas(emptyLoopFixture) == -1 and
+      runtimeZeroVoltas([9]) == 1,
+      "oraculo runtime: break nao cobre zero voltas")
 echo "OK total ", checks, " checks"
