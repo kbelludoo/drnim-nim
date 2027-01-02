@@ -1197,6 +1197,19 @@ proc obligations*(src: string): seq[Obligation] =
         for w in whiles: acc &= w.ctx
         acc
 
+    template loopBetweenCurrentBranch(): bool =
+      ## A return/result assignment inside a nested loop is not necessarily
+      ## executed: the loop may have zero iterations. Such a path may be
+      ## checked individually, but cannot cover the enclosing if branch.
+      block:
+        var nestedLoop = false
+        if branches.len > 0:
+          for l in loops:
+            if l.indent > branches[^1].indent: nestedLoop = true
+          for w in whiles:
+            if w.indent > branches[^1].indent: nestedLoop = true
+        nestedLoop
+
     template snapshotCtx(): tuple[branch, loop, whileCtx: seq[seq[string]]] =
       (branches.mapIt(it.ctx), loops.mapIt(it.ctx),
        whiles.mapIt(it.ctx))
@@ -1295,8 +1308,21 @@ proc obligations*(src: string): seq[Obligation] =
         ctx.add fact
         if persists: freshFacts.add fact
         replacements.add (call.start, call.stop, retVar)
-      # aplica substituições de trás pra frente (não invalida índices)
-      for r in replacements.reversed:
+      # Substitui apenas intervalos máximos, não sobrepostos, na
+      # ordem direita-esquerda real. Uma chamada externa substituída
+      # já cobre o texto da interna; reescrever ambos com offsets
+      # antigos causa IndexDefect ou texto incorreto. Os retornos das
+      # internas continuam disponíveis para os requires abaixo.
+      var maximalReplacements: seq[tuple[start, stop: int, text: string]] = @[]
+      for r in replacements:
+        var contained = false
+        for other in replacements:
+          if other.start < r.start and other.stop > r.stop:
+            contained = true
+        if not contained: maximalReplacements.add r
+      maximalReplacements.sort(proc(a, b: tuple[start, stop: int, text: string]): int =
+        cmp(b.start, a.start))
+      for r in maximalReplacements:
         effective = effective[0..<r.start] & r.text &
                     effective[r.stop..^1]
 
@@ -1322,18 +1348,25 @@ proc obligations*(src: string): seq[Obligation] =
       for k, call in calls:
         let callee = byName[call.name]
         if callee.requires.len == 0: continue
-        # o ensures da própria chamada não vale pra provar o
-        # contrato dela (`let x = f(x)` provaria requires
-        # sobre o x velho com a promessa sobre o x novo)
-        var ctxContrato = ctx
-        if ensureFacts[k].len > 0:
-          let posFato = ctxContrato.find(ensureFacts[k])
-          if posFato >= 0: ctxContrato.delete(posFato)
+        # Um contrato deve valer antes da sua própria chamada.
+        # Só o contexto de entrada e ensures de chamadas estritamente
+        # contidas nos argumentos podem ser usados: estas já produziram
+        # valores para os argumentos e têm seus próprios requires
+        # conferidos separadamente. Promessas da própria chamada, de
+        # chamadas irmãs ou externas são proibidas aqui; de outro modo
+        # duas chamadas inválidas poderiam provar-se por contradição.
+        # A dependência por contenção estrita é acíclica.
+        var ctxContrato = ctxIn
+        for k2, inner in calls:
+          if inner.start > call.start and inner.stop < call.stop and
+             ensureFacts[k2].len > 0:
+            ctxContrato.add ensureFacts[k2]
         var subs = initTable[string, string]()
         for i, param in callee.params: subs[param] = call.args[i]
         var goal = substitute(callee.requires, subs)
         for k2, inner in calls:
-          if retVars[k2].len == 0: continue
+          if retVars[k2].len == 0 or inner.start <= call.start or
+             inner.stop >= call.stop: continue
           let innerText = line[inner.start..<inner.stop]
           let pos = goal.find(innerText)
           if pos >= 0:
@@ -1862,7 +1895,7 @@ proc obligations*(src: string): seq[Obligation] =
           ensuresPaths.add ("return", lbl, expr,
                             baseFacts & facts & branchCtxAll() &
                             loopCtxAll() & whileCtxAll())
-          if branches.len > 0 and
+          if branches.len > 0 and not loopBetweenCurrentBranch() and
              branches[^1].label notin branches[^1].returned:
             branches[^1].returned.add branches[^1].label
         else:
@@ -1881,7 +1914,7 @@ proc obligations*(src: string): seq[Obligation] =
       # volta, e o valor de antes segue valendo no caminho de
       # zero voltas (restaurado no fechamento do while).
       if loops.len == 0 and aOk and aTarget == "result":
-        if inBranchNow:
+        if inBranchNow and not loopBetweenCurrentBranch():
           branches[^1].assign = branches[^1].assign.filterIt(
             it.label != branches[^1].label)
           branches[^1].assign.add ("assign", branches[^1].label,
@@ -1989,6 +2022,19 @@ const UnsupportedWords = ["shl", "shr", "xor", "notin", "is", "of", "as",
 # declaração (parâmetro, retorno, let/var), não de novo aqui
 const AllowedTypes = ["int", "openArray[int]", "seq[int]"]
 
+proc hiddenCallArgOperation(arg: string): bool =
+  ## A conta pode estar depois de outra chamada, quando
+  ## arithObligations não reconhece o operando. Aqui só precisamos
+  ## detectar sintaticamente risco de perda de cobertura, não prová-lo.
+  if findAccesses(arg).len > 0: return true
+  let toks = arithTokens(arg)
+  # Um único literal assinado não é uma conta dinâmica.
+  if toks.len == 2 and toks[0].text in ["+", "-"] and toks[1].isNum:
+    return false
+  for tok in toks:
+    if tok.text in ["+", "-", "*", "div", "mod"]:
+      return true
+
 proc uncheckedParts*(src: string): seq[string] =
   ## lista do que o verificador não conferiu, "linha N: motivo".
   ## Vazia = o arquivo inteiro está dentro do subset conferido.
@@ -2020,6 +2066,17 @@ proc uncheckedParts*(src: string): seq[string] =
   template scanExpr(lineNo: int, code, trecho: string,
                     inSignature: bool) =
     ## operadores, campos, float e chamadas fora do subset numa linha
+    # Substituir uma chamada com ensures pelo valor de retorno pode
+    # ocultar acesso/conta no argumento. Enquanto o verificador não
+    # verifica a avaliação completa desses argumentos, não declara
+    # cobertura total da linha. Isto é aviso conservador, não prova.
+    if not inSignature:
+      for call in findCalls(code, byName, procName):
+        if byName[call.name].ensures.len > 0:
+          if call.args.anyIt(hiddenCallArgOperation(it)):
+            warn(lineNo, "argumento com acesso/conta em chamada com " &
+                 "ensures não é conferido integralmente", trecho)
+            break
     if '/' in code:
       warn(lineNo, "divisão com `/` (float) não é conferida; " &
            "inteiro conferido é `div`/`mod`", trecho)
